@@ -144,6 +144,8 @@ Later `confdir` fragments only add:
 - the log section: level, error and access files, `dnsLog` and `maskAddress`;
 - whichever local SOCKS and HTTP inbounds are enabled, plus the inbounds required by the interception mode.
 
+Outbounds in the old format are converted, because the core from v26.12.22 on rejects `settings.vnext` and `settings.servers` and ignores `mux` next to `settings`: the server fields move straight into `settings`, and `mux` of VLESS and VMess becomes `settings.multiplex`. The event log names the outbounds this touched.
+
 Source inbounds are handled by the rules described under "Inbounds, Theirs and Yours".
 
 Container-managed inbound tags are stable and reserved:

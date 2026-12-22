@@ -286,9 +286,8 @@ EOF
   restriction=$(jq -r '
     def sentinel:
       ((.protocol? // "") | ascii_downcase) == "vless" and
-      .settings.vnext[0].address? == "0.0.0.0" and
-      .settings.vnext[0].port? == 1 and
-      .settings.vnext[0].users[0].id? == "00000000-0000-0000-0000-000000000000";
+      ([.settings.vnext[0]? | {address, port, id: .users[0].id?}] + [.settings? | {address, port, id}?] |
+        any(.[]; .address == "0.0.0.0" and .port == 1 and .id == "00000000-0000-0000-0000-000000000000"));
     [.[] as $config |
       $config.outbounds[]? |
       select(sentinel) as $outbound |
@@ -304,9 +303,8 @@ EOF
       $protocol == "freedom" or $protocol == "blackhole" or $protocol == "dns" or $protocol == "loopback";
     def sentinel:
       ((.protocol? // "") | ascii_downcase) == "vless" and
-      .settings.vnext[0].address? == "0.0.0.0" and
-      .settings.vnext[0].port? == 1 and
-      .settings.vnext[0].users[0].id? == "00000000-0000-0000-0000-000000000000";
+      ([.settings.vnext[0]? | {address, port, id: .users[0].id?}] + [.settings? | {address, port, id}?] |
+        any(.[]; .address == "0.0.0.0" and .port == 1 and .id == "00000000-0000-0000-0000-000000000000"));
     any(.[]; any(.outbounds[]?; (service | not) and (sentinel | not)))
   ' "$fetch_tmp" 2>/dev/null || printf false)
   fetch_force_empty=0

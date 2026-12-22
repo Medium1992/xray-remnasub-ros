@@ -726,6 +726,8 @@ EOF
     fi
     probe_actual_fingerprint=$(tr -d '\n' < "$probe_canonical" | openssl dgst -sha256 2>/dev/null | awk '{print $NF}')
     [ "$probe_actual_fingerprint" = "$probe_expected_fingerprint" ] || reply_error 'Configuration metadata is stale'
+    # Отпечаток сверен с источником; дальше — тот же вид, что у сборки.
+    jq -f /scripts/outbounds.jq "$probe_raw" > "$probe_raw.tmp" && mv "$probe_raw.tmp" "$probe_raw" || reply_error 'Could not assemble health check configuration'
     load_settings
     probe_geodata_overlay=$PROBE_TEMP_DIR/geodata-overlay.json
     probe_geodata_metadata=$PROBE_TEMP_DIR/geodata-metadata.json
@@ -977,6 +979,7 @@ EOF
       unlock_job "$id-selection"
     fi
     [ "$probe_ready" = 1 ] || reply_error 'Configurations are not ready'
+    jq -f /scripts/outbounds.jq "$probe_raw" > "$probe_raw.tmp" && mv "$probe_raw.tmp" "$probe_raw" || reply_error 'Could not assemble health check configuration'
     load_settings
     probe_default_url=$(b64_decode "$XRAY_PROBE_URL_B64")
     case "$probe_default_url" in

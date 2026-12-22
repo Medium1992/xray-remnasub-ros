@@ -1214,6 +1214,28 @@ build_xray_config() {
     rm -f "$build_outbounds"
   fi
 
+  # Ядро с v26.12.22 не принимает settings.vnext и settings.servers и не читает
+  # mux рядом с settings. Подписки и сохранённые в панели outbound'ы бывают и
+  # такими, поэтому переводятся здесь, после слияния (scripts/outbounds.jq).
+  build_outbounds_tmp=$RUNTIME_DIR/$build_id.outbounds-current.$build_tag.json
+  if ! jq -f /scripts/outbounds.jq "$BUILD_CANDIDATE_DIR/10-subscription.json" > "$build_outbounds_tmp"; then
+    rm -f "$build_outbounds_tmp"
+    BUILD_ERROR='Could not convert outbounds to the current core format'
+    discard_build_candidate
+    return 1
+  fi
+  build_converted=$(jq -r --slurpfile before "$BUILD_CANDIDATE_DIR/10-subscription.json" '
+      [(.outbounds // []), ($before[0].outbounds // [])] | transpose |
+      map(select(.[0] != .[1] and (.[0].settings != .[1].settings)) | .[0].tag // "(untagged)" | tostring) | join(", ")
+    ' "$build_outbounds_tmp" 2>/dev/null | tr -d '\r\n' | head -c 400) || build_converted=
+  if ! mv "$build_outbounds_tmp" "$BUILD_CANDIDATE_DIR/10-subscription.json"; then
+    rm -f "$build_outbounds_tmp"
+    BUILD_ERROR='Could not convert outbounds to the current core format'
+    discard_build_candidate
+    return 1
+  fi
+  [ -z "$build_converted" ] || build_event INFO "$build_id" "outbounds converted from the old format (vnext, servers, mux) the core no longer reads: $build_converted"
+
   # Пулы fakedns, которые конфигурация реально использует. Раздел fakedns —
   # объект или массив пулов; без него fakedns включает и сервер "fakedns" в
   # dns.servers, и тогда ядро само заводит пулы по умолчанию с учётом

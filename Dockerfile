@@ -8,6 +8,9 @@ ARG XRAY_CUSTOM_CORE=0
 ARG XRAY_RELEASE_REPO=XTLS/Xray-core
 ARG XRAY_RELEASE_TAG=v26.7.28
 RUN apk add --no-cache curl unzip
+# Тег релиза своей сборки не меняется, меняются файлы за ним. Дата публикации
+# входит в ключ кэша, иначе слой со старым ядром взялся бы готовым.
+ARG XRAY_RELEASE_STAMP=
 RUN set -eu; \
     case "$TARGETARCH/$TARGETVARIANT" in \
       amd64/*) asset=Xray-linux-64.zip ;; \

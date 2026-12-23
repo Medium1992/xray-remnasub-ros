@@ -4,6 +4,7 @@ set -u
 . /lib.sh
 
 XRAY_PID=
+PAUSE_PID=
 RESTART_REQUESTED=0
 STOPPING=0
 ROUTING_ACTIVE=0
@@ -578,10 +579,38 @@ process_jobs() {
   done
 }
 
+# Наборы geodata, на которые не ссылается ни одна собранная конфигурация.
+# После перезапуска контейнера каталоги версий пусты, а наборы на накопителе
+# целы, поэтому пока собраны не все профили, ничего не удаляется.
+prune_geodata() {
+  for prune_profile in "$PROFILES_DIR"/p-*.conf; do
+    [ -f "$prune_profile" ] || continue
+    prune_id=${prune_profile##*/}; prune_id=${prune_id%.conf}
+    [ ! -s "$(profile_source "$prune_id")" ] || [ -s "$(profile_active_pointer "$prune_id")" ] || return 0
+  done
+  prune_keep=$RUNTIME_DIR/geodata-keep.$SELF_PID
+  : > "$prune_keep" || return 0
+  for prune_metadata in "$RUNTIME_DIR"/p-*.versions/v-*/.metadata/geodata.json \
+                        "$RUNTIME_DIR"/p-*.candidate.*/.metadata/geodata.json; do
+    [ -f "$prune_metadata" ] || continue
+    if ! jq -er '.asset_dir | strings' "$prune_metadata" >> "$prune_keep" 2>/dev/null; then
+      rm -f "$prune_keep"
+      return 0
+    fi
+  done
+  /scripts/geodata.sh prune "$prune_keep" || event_log ERROR system 'could not remove unused geodata assets'
+  rm -f "$prune_keep"
+}
+
 refresh_worker() {
   adopt_self_pid
+  prune_after=$(($(date +%s) + 3600))
   while :; do
     now=$(date +%s)
+    if [ "$now" -ge "$prune_after" ]; then
+      prune_after=$((now + 3600))
+      prune_geodata
+    fi
     for profile in "$PROFILES_DIR"/p-*.conf; do
       [ -f "$profile" ] || continue
       id=${profile##*/}; id=${id%.conf}
@@ -623,8 +652,24 @@ EOF
   done
 }
 
+# Пауза supervisor, которую прерывают HUP и TERM: обычный sleep досыпает до
+# конца, и ловушка сигнала выполняется только после него.
+pause() {
+  sleep "$1" &
+  PAUSE_PID=$!
+  if [ "$STOPPING" = 0 ] && [ "$RESTART_REQUESTED" = 0 ]; then
+    wait "$PAUSE_PID" 2>/dev/null || true
+  fi
+  kill "$PAUSE_PID" 2>/dev/null || true
+  wait "$PAUSE_PID" 2>/dev/null || true
+  PAUSE_PID=
+  # Прервали новой конфигурацией — падения прежней к ней не относятся.
+  [ "$RESTART_REQUESTED" = 0 ] || CORE_FAST_FAILS=0
+}
+
 reload() {
   RESTART_REQUESTED=1
+  [ -z "$PAUSE_PID" ] || kill "$PAUSE_PID" 2>/dev/null || true
   [ -n "$XRAY_PID" ] && terminate_xray "$XRAY_PID" || true
 }
 
@@ -731,6 +776,7 @@ EOF
 
 stop() {
   STOPPING=1
+  [ -z "$PAUSE_PID" ] || kill "$PAUSE_PID" 2>/dev/null || true
   [ -n "$XRAY_PID" ] && terminate_xray "$XRAY_PID" || true
   LISTENER_MODE=${LISTENER_MODE:-auto} REDIR_PORT=${REDIR_PORT:-12345} TPROXY_PORT=${TPROXY_PORT:-12346} /scripts/network.sh shutdown || true
 }
@@ -1120,7 +1166,7 @@ supervisor() {
       fi
       write_core_status crashed "$ACTIVE_PROFILE_ID" '' "$CORE_FAST_FAILS" 3 \
         "${ready_reason:-did not start listening on port $xray_ready_port}"
-      sleep 3
+      pause 3
       continue
     fi
     if [ "$STOPPING" = 1 ] || [ "$RESTART_REQUESTED" = 1 ]; then
@@ -1185,7 +1231,7 @@ supervisor() {
       core_reason=${core_reason:-interception rules could not be applied}
       event_log ERROR "$ACTIVE_PROFILE_ID" "Xray stopped because interception rules failed"
       write_core_status crashed "$ACTIVE_PROFILE_ID" "$rc" 0 5 "$core_reason"
-      sleep 5
+      pause 5
       continue
     fi
     if [ "$core_runtime_seconds" -lt 30 ]; then
@@ -1208,7 +1254,7 @@ supervisor() {
     done
     [ "$core_delay" -le 60 ] || core_delay=60
     write_core_status crashed "$ACTIVE_PROFILE_ID" "$rc" "$CORE_FAST_FAILS" "$core_delay" "$core_reason"
-    sleep "$core_delay"
+    pause "$core_delay"
   done
 }
 
@@ -1322,8 +1368,7 @@ start_refresh_worker() {
 # проб на 400 строк.
 api_call() {
   api_action=$1 api_body=${2:-}
-  REQUEST_METHOD=POST   QUERY_STRING="action=$api_action"   HTTP_HOST=localhost   HTTP_ORIGIN=http://localhost   CONTENT_LENGTH=${#api_body}   GATEWAY_INTERFACE=CGI/1.1     /www/cgi-bin/api <<API_REQUEST_BODY | awk 'body { print } /^
-?$/ { body = 1 }'
+  REQUEST_METHOD=POST   QUERY_STRING="action=$api_action"   HTTP_HOST=localhost   HTTP_ORIGIN=http://localhost   CONTENT_LENGTH=${#api_body}   GATEWAY_INTERFACE=CGI/1.1     /www/cgi-bin/api <<API_REQUEST_BODY | awk 'body { print } /^\r?$/ { body = 1 }'
 $api_body
 API_REQUEST_BODY
 }
@@ -1332,6 +1377,7 @@ failover_worker() {
   adopt_self_pid
   failover_failures=0
   failover_profile=
+  failover_broken=0
   while :; do
     sleep 15
     load_settings
@@ -1349,10 +1395,21 @@ failover_worker() {
     failover_now=$(date +%s)
     [ $((failover_now - failover_last)) -ge "$FAILOVER_INTERVAL_SECONDS" ] || continue
     printf '%s\n' "$failover_now" > "$RUNTIME_DIR/failover.at"
-    failover_results=$(api_call probe-all "profile_id=$ACTIVE_PROFILE_ID" 2>/dev/null || true)
-    printf '%s' "$failover_results" | jq -e '.ok == true' >/dev/null 2>&1 || continue
     failover_selected=$(state_get "$(profile_path "$ACTIVE_PROFILE_ID")" SELECTED_INDEX 0)
     valid_number "$failover_selected" || failover_selected=0
+    # Пока выбранная отвечает, проверяется только она. Остальные нужны, когда
+    # подошло время выбирать замену.
+    failover_request="profile_id=$ACTIVE_PROFILE_ID"
+    [ "$failover_failures" -ge 1 ] || failover_request="$failover_request&config_index=$failover_selected"
+    failover_results=$(api_call probe-all "$failover_request" 2>/dev/null || true)
+    if ! printf '%s' "$failover_results" | jq -e '.ok == true' >/dev/null 2>&1; then
+      failover_error=$(printf '%s' "$failover_results" | jq -r '.error // empty' 2>/dev/null || true)
+      [ "$failover_broken" = 1 ] ||
+        event_log ERROR "$ACTIVE_PROFILE_ID" "automatic failover could not run its health check: ${failover_error:-no answer}"
+      failover_broken=1
+      continue
+    fi
+    failover_broken=0
     failover_alive_now=$(printf '%s' "$failover_results" | jq -r --argjson index "$failover_selected"       '[.results[]? | select(.index == $index) | select(.delay_ms != null)] | length' 2>/dev/null || printf 0)
     valid_number "$failover_alive_now" || failover_alive_now=0
     if [ "$failover_alive_now" != 0 ]; then

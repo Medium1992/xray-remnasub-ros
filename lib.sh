@@ -380,12 +380,18 @@ runtime_matches_candidate() {
 # уже падало, и не ставить её снова каждым плановым обновлением.
 candidate_fingerprint() {
   fingerprint_dir=$1
-  for fingerprint_file in \
-    10-subscription.json 70-container-geodata-tail.json 80-container-log.json 90-container-inbounds.json \
-    .metadata/configs.json .metadata/listener.json .metadata/source.sha256 .metadata/geodata.json; do
-    [ -f "$fingerprint_dir/$fingerprint_file" ] || return 1
-    cat "$fingerprint_dir/$fingerprint_file" || return 1
-  done | sha256sum | cut -d' ' -f1
+  # Из geodata.json берётся только ключ набора: время подготовки и даты файлов
+  # там новые у каждой сборки, и отпечаток с ними не совпал бы никогда.
+  fingerprint_assets=$(jq -er '.asset_key | strings' "$fingerprint_dir/.metadata/geodata.json" 2>/dev/null) || return 1
+  {
+    printf '%s\n' "$fingerprint_assets"
+    for fingerprint_file in \
+      10-subscription.json 70-container-geodata-tail.json 80-container-log.json 90-container-inbounds.json \
+      .metadata/configs.json .metadata/listener.json .metadata/source.sha256; do
+      [ -f "$fingerprint_dir/$fingerprint_file" ] || return 1
+      cat "$fingerprint_dir/$fingerprint_file" || return 1
+    done
+  } | sha256sum | cut -d' ' -f1
 }
 
 failed_runtime_file() { valid_profile_id "$1" && printf '%s/%s.failed' "$STATUS_DIR" "$1"; }
@@ -1377,7 +1383,11 @@ build_xray_config() {
        --argjson redir_port "$REDIR_PORT" \
        --argjson tproxy_port "$TPROXY_PORT" \
        --argjson dns_enabled "$DNS_INBOUND_ENABLED" \
-       --argjson dns_port "$DNS_INBOUND_PORT" '
+       --argjson dns_port "$DNS_INBOUND_PORT" \
+       --argjson socks_enabled "$LOCAL_SOCKS_ENABLED" \
+       --argjson socks_port "$LOCAL_SOCKS_PORT" \
+       --argjson http_enabled "$LOCAL_HTTP_ENABLED" \
+       --argjson http_port "$LOCAL_HTTP_PORT" '
        def ascii_space:
          . == 9 or . == 10 or . == 11 or . == 12 or . == 13 or . == 32;
        def ascii_digit:
@@ -1414,6 +1424,10 @@ build_xray_config() {
        def uses_ip_listener($inbound):
          (($inbound.listen? // "") | if type == "string" then . else "" end) as $listen |
          ((($listen | startswith("/")) or ($listen | startswith("@"))) | not);
+       # Вход подписки на loopback с локальным входом контейнера уживается.
+       def loopback_listener($inbound):
+         (($inbound.listen? // "") | if type == "string" then ascii_downcase else "" end) as $listen |
+         ($listen | startswith("127.")) or $listen == "::1" or $listen == "[::1]" or $listen == "localhost";
        def configured_networks($inbound):
          (($inbound.protocol? // "") | tostring | ascii_downcase) as $protocol |
          if $protocol == "tun" then []
@@ -1429,7 +1443,9 @@ build_xray_config() {
          else . end) |
          unique;
        def managed_listeners($mode; $redir; $tproxy):
-         [{name:"web UI",network:"tcp",port:80},{name:"mixed",network:"tcp",port:1080}] +
+         [{name:"web UI",network:"tcp",port:80}] +
+         (if $socks_enabled == 1 then [{name:"SOCKS",network:"tcp",port:$socks_port,local:true},{name:"SOCKS",network:"udp",port:$socks_port,local:true}] else [] end) +
+         (if $http_enabled == 1 then [{name:"HTTP",network:"tcp",port:$http_port,local:true}] else [] end) +
          (if $dns_enabled == 1 then [{name:"DNS",network:"tcp",port:$dns_port},{name:"DNS",network:"udp",port:$dns_port}] else [] end) +
          if $mode == "tproxy" then [
            {name:"TPROXY",network:"tcp",port:$tproxy},
@@ -1445,6 +1461,7 @@ build_xray_config() {
        ([managed_listeners($listener_mode; $redir_port; $tproxy_port)[] as $managed |
          $inbounds[] as $inbound |
          select(uses_ip_listener($inbound)) |
+         select(($managed.local? // false | not) or (loopback_listener($inbound) | not)) |
          select((configured_networks($inbound) | index($managed.network)) != null) |
          select(uses_port($config; $inbound; $managed.port)) |
          {type:"listener",tag:($inbound.tag? | clean_text),protocol:($inbound.protocol? | clean_text),managed:$managed}] +

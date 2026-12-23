@@ -546,6 +546,8 @@ prepare() {
     fi
     fail 'Could not lock geodata assets'
   fi
+  # Пока ждали блокировку, неиспользуемый набор могла удалить очистка.
+  mkdir -p "$ASSET_DIR" && chmod 700 "$ASSET_DIR" 2>/dev/null || fail 'Could not create geodata storage'
   lease_directory=$LOCK_ROOT/$asset_slot.leases
   prune_leases "$lease_directory"
   if [ "$ACTIVE_LEASES" -gt 0 ] && [ "${PREPARE_REQUIRE_FREE:-0}" = 1 ]; then
@@ -721,6 +723,38 @@ EOF
   lock_release "$asset_lock"
 }
 
+# Возраст набора: .metadata.json переписывает каждая подготовка, а у набора с
+# оборвавшейся загрузкой его нет вовсе — тогда смотрим на сам каталог.
+asset_set_is_old() {
+  old_mtime=$(file_mtime "$1/.metadata.json" 2>/dev/null) || old_mtime=$(file_mtime "$1" 2>/dev/null) || return 1
+  case "$old_mtime" in ''|*[!0-9]*) return 1 ;; esac
+  [ $(($(date +%s) - old_mtime)) -ge 3600 ]
+}
+
+# Удаляет наборы, которых нет в списке KEEP_FILE, никем не занятые и старше
+# часа: свежий мог быть подготовлен сборкой, которая ещё не закончилась.
+prune() {
+  prune_keep=$1
+  [ -f "$prune_keep" ] || fail 'Geodata keep list is missing'
+  mkdir -p "$LOCK_ROOT" || fail 'Could not create geodata lock directory'
+  for prune_dir in "$MEMORY_ROOT"/* "$PERSISTENT_ROOT"/*; do
+    [ -d "$prune_dir" ] && [ ! -L "$prune_dir" ] || continue
+    asset_location "$prune_dir" || continue
+    ! grep -Fxq -- "$prune_dir" "$prune_keep" || continue
+    asset_set_is_old "$prune_dir" || continue
+    prune_slot=$ASSET_LOCATION_STORAGE-$ASSET_LOCATION_KEY
+    prune_lock=$LOCK_ROOT/$prune_slot.lock
+    lock_acquire "$prune_lock" || continue
+    prune_leases "$LOCK_ROOT/$prune_slot.leases"
+    if [ "$ACTIVE_LEASES" -eq 0 ] && asset_set_is_old "$prune_dir"; then
+      if rm -rf "$prune_dir"; then
+        progress "removed unused asset set $prune_dir"
+      fi
+    fi
+    lock_release "$prune_lock"
+  done
+}
+
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
@@ -743,5 +777,10 @@ case "${1:-}" in
     [ "$#" -eq 3 ] || fail 'Usage: geodata.sh lease-release ASSET_DIR OWNER_PID'
     lease_release "$2" "$3"
     ;;
-  *) fail 'Usage: geodata.sh prepare|prepare-probe|prepare-start SELECTED_JSON OVERLAY_JSON METADATA_JSON memory|persistent, or geodata.sh lease-acquire|lease-release ASSET_DIR OWNER_PID' ;;
+  prune)
+    [ "$#" -eq 2 ] || fail 'Usage: geodata.sh prune KEEP_FILE'
+    LOCK_MAX_ATTEMPTS=20
+    prune "$2"
+    ;;
+  *) fail 'Usage: geodata.sh prepare|prepare-probe|prepare-start SELECTED_JSON OVERLAY_JSON METADATA_JSON memory|persistent, or geodata.sh lease-acquire|lease-release ASSET_DIR OWNER_PID, or geodata.sh prune KEEP_FILE' ;;
 esac

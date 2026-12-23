@@ -159,6 +159,7 @@ jobs:
             XRAY_CUSTOM_CORE=${{ env.XRAY_CUSTOM_CORE }}
             XRAY_RELEASE_REPO=${{ env.xray_release_repo }}
             XRAY_RELEASE_TAG=${{ env.xray_release_tag }}
+            XRAY_RELEASE_STAMP=${{ env.xray_release_stamp }}
           tags: |
             ${{ env.GHCR_IMAGE }}:${{ env.xray }}
             ${{ env.GHCR_IMAGE }}:latest

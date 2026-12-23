@@ -66,6 +66,16 @@ state_unlock() {
   fi
 }
 
+# Оставляет в сводной конфигурации проверки только перечисленные записи
+# подписки (keep=true) или всё, кроме них (keep=false).
+probe_filter() {
+  jq --argjson list "$1" --argjson keep "$2" --arg prefix "$probe_prefix" '
+    .outbounds |= map(
+      ((.tag | if startswith($prefix) then .[($prefix | length):] else .[1:] end) | split("-")[0] | tonumber) as $index |
+      select((($list | index($index)) != null) == $keep))
+  ' "$3"
+}
+
 probe_cleanup() {
   if [ -n "$PROBE_XRAY_PID" ] && kill -0 "$PROBE_XRAY_PID" 2>/dev/null; then
     kill -TERM "$PROBE_XRAY_PID" 2>/dev/null || true
@@ -755,7 +765,7 @@ EOF
     if ! jq \
       --arg default_url "$probe_default_url" \
       --arg default_method "$XRAY_PROBE_HTTP_METHOD" \
-      --argjson default_timeout "$XRAY_PROBE_TIMEOUT_SECONDS" '
+      --argjson default_timeout "$XRAY_PROBE_TIMEOUT_SECONDS" "$(cat /scripts/probe-targets.jq)"'
       def ascii_space:
         . == 9 or . == 10 or . == 11 or . == 12 or . == 13 or . == 32;
       def ascii_digit:
@@ -784,21 +794,6 @@ EOF
       def http_method:
         type == "string" and length > 0 and length <= 32 and
         (explode | all(.[]; http_method_char));
-      def proxy:
-        type == "object" and
-        ((.protocol? // "" | tostring | ascii_downcase) as $protocol |
-          (["freedom","blackhole","dns","loopback"] | index($protocol)) == null);
-      def selectors($value):
-        [($value // [])[] | select(type == "string")];
-      def matching($outbounds; $selectors):
-        [$outbounds[] as $outbound |
-          ($outbound.tag? // null) as $tag |
-          select(($tag | type) == "string" and ($tag | length) > 0) |
-          select(any($selectors[]; . as $selector | $tag | startswith($selector))) |
-          $outbound];
-      def unique_tags:
-        reduce .[] as $outbound ([];
-          if any(.[]; .tag == $outbound.tag) then . else . + [$outbound] end);
       def timeout_value($value; $fallback):
         if ($value | type) == "string" and ($value | length) > 0 then $value else (($fallback | tostring) + "s") end;
       def wait_seconds($value; $fallback):
@@ -810,23 +805,18 @@ EOF
           else 120 end
         else $fallback end;
       . as $config |
-      [($config.outbounds // [])[] | select(proxy)] as $outbounds |
-      selectors($config.burstObservatory.subjectSelector) as $burst_selectors |
-      selectors($config.observatory.subjectSelector) as $regular_selectors |
-      (matching($outbounds; $burst_selectors) | unique_tags) as $burst_targets |
-      (matching($outbounds; $regular_selectors) | unique_tags) as $regular_targets |
-      if ($burst_targets | length) > 0 then
+      probe_targets as $probe |
+      ($probe.targets[0:64]) as $targets |
+      if $probe.source == "burst" then
         (($config.burstObservatory.pingConfig.timeout // null) as $timeout |
          ($config.burstObservatory.pingConfig.httpMethod // $default_method | tostring | trim_space | ascii_upcase) as $method |
-        {source:"burst",targets:$burst_targets,url:($config.burstObservatory.pingConfig.destination // $default_url),
+        {source:$probe.source,targets:$targets,url:($config.burstObservatory.pingConfig.destination // $default_url),
          timeout:timeout_value($timeout; $default_timeout),wait_timeout:wait_seconds($timeout; $default_timeout),
          method:(if ($method | http_method) then $method else $default_method end)})
-      elif ($regular_targets | length) > 0 then
-        {source:"observatory",targets:$regular_targets,url:($config.observatory.probeURL // $default_url),timeout:"5s",wait_timeout:5,method:"GET"}
-      elif ($outbounds | length) > 0 then
-        {source:"default",targets:$outbounds[0:1],url:$default_url,timeout:(($default_timeout | tostring) + "s"),wait_timeout:$default_timeout,method:$default_method}
+      elif $probe.source == "observatory" then
+        {source:$probe.source,targets:$targets,url:($config.observatory.probeURL // $default_url),timeout:"5s",wait_timeout:5,method:"GET"}
       else
-        {source:"none",targets:[],url:$default_url,timeout:(($default_timeout | tostring) + "s"),wait_timeout:$default_timeout,method:$default_method}
+        {source:$probe.source,targets:$targets,url:$default_url,timeout:(($default_timeout | tostring) + "s"),wait_timeout:$default_timeout,method:$default_method}
       end
     ' "$probe_raw" > "$probe_plan"; then
       reply_error 'Could not prepare health check'
@@ -834,7 +824,6 @@ EOF
     probe_total=$(jq -r '.targets | length' "$probe_plan" 2>/dev/null)
     valid_number "$probe_total" || reply_error 'Could not count proxy outbounds'
     [ "$probe_total" -ge 1 ] || reply_error 'Configuration has no proxy outbound to check'
-    [ "$probe_total" -le 16 ] || reply_error 'Configuration has more than 16 proxy outbounds to check'
     probe_source_kind=$(jq -r '.source' "$probe_plan")
     probe_url=$(jq -r '.url // empty' "$probe_plan")
     probe_timeout=$(jq -r '.timeout' "$probe_plan")
@@ -952,10 +941,12 @@ EOF
       '{ok:true,index:$index,reachable:$reachable,delay_ms:$delay,alive:$alive,total:$total,method:$method,source:$source}'
     ;;
   probe-all)
-    # Все конфигурации одним ядром: burstObservatory опрашивает outbound
-    # параллельно. dns, routing и geodata не переносятся — проверка идёт через
-    # outbound напрямую, мимо маршрутизации.
+    # Все конфигурации одним ядром, а с config_index — только одна из них:
+    # burstObservatory опрашивает outbound параллельно. dns, routing и geodata не
+    # переносятся — проверка идёт через outbound напрямую, мимо маршрутизации.
     id=$(form_value profile_id); profile=$(profile_path "$id") || reply_error 'Invalid profile'; [ -f "$profile" ] || reply_error 'Profile not found'
+    probe_only=$(form_value config_index)
+    [ -z "$probe_only" ] || valid_number "$probe_only" || reply_error 'Invalid configuration'
     command -v nc >/dev/null 2>&1 || reply_error 'Health check is unavailable'
     command -v wget >/dev/null 2>&1 || reply_error 'Health check is unavailable'
     probe_lock || { probe_cleanup; reply_error 'Another health check is still running'; }
@@ -1000,11 +991,8 @@ EOF
       --arg metrics_listen "127.0.0.1:$probe_metrics_port" \
       --arg url "$probe_default_url" \
       --arg method "$probe_method" \
-      --arg timeout "${probe_wait_timeout}s" '
-      def proxy:
-        type == "object" and
-        ((.protocol? // "" | tostring | ascii_downcase) as $protocol |
-          (["freedom","blackhole","dns","loopback"] | index($protocol)) == null);
+      --argjson only "${probe_only:-null}" \
+      --arg timeout "${probe_wait_timeout}s" "$(cat /scripts/probe-targets.jq)"'
       # Теги переписываются на c<конфигурация>-<позиция>, иначе одинаковые теги
       # из разных элементов столкнутся. Ссылки цепочек переносятся по той же карте.
       def retag($i; $outs):
@@ -1020,11 +1008,16 @@ EOF
              then .sockopt.dialerProxy = $map[.sockopt.dialerProxy] else . end)];
       [to_entries[]
        | .key as $i
+       | select($only == null or $i == $only)
        | select(.value | type == "object")
        | (retag($i; (.value.outbounds // []))) as $outs
-       | {index: $i, outbounds: $outs,
-          target: ([$outs | to_entries[] | select(.value | proxy) | .key] | first)}] as $configs |
-      ($configs | map(select(.target != null) | {index, tag: ($prefix + (.index | tostring)), source: .outbounds[.target]})) as $targets |
+       | {index: $i, outbounds: $outs, targets: (.value | probe_targets | .positions | map($outs[.]))}
+       | select(.targets | length > 0)] as $configs |
+      # Не больше 128 запросов разом: чем больше конфигураций, тем меньше
+      # серверов балансировщика проверяется у каждой.
+      ([1, (128 / ([1, ($configs | length)] | max) | floor)] | max) as $limit |
+      [$configs[] | .index as $i | .targets[0:$limit] | to_entries[]
+       | {index: $i, tag: "\($prefix)\($i)-\(.key)", source: .value}] as $targets |
       {plan: ($targets | map({index, tag})),
        config: {
          log: {loglevel: "error"},
@@ -1043,10 +1036,34 @@ EOF
     probe_total=$(jq -r 'length' "$probe_plan" 2>/dev/null)
     valid_number "$probe_total" || reply_error 'Could not count configurations'
     [ "$probe_total" -ge 1 ] || reply_error 'No configuration has a proxy outbound to check'
-    [ "$probe_total" -le 64 ] || reply_error 'Subscription has more than 64 configurations to check'
-    if ! xray run -test -c "$probe_config" > "$PROBE_TEMP_DIR/xray.log" 2>&1; then
-      reply_error 'Xray rejected health check configuration'
-    fi
+    probe_configs_total=$(jq -r 'map(.index) | unique | length' "$probe_plan")
+    [ "$probe_configs_total" -le 64 ] || reply_error 'Subscription has more than 64 configurations to check'
+    # Одна запись, которую ядро не принимает, не должна лишать проверки все
+    # остальные. Обычно ядро называет тег виновника; не назвало — ищем перебором.
+    probe_rejected=' '
+    probe_searched=0
+    while ! xray run -test -c "$probe_config" > "$PROBE_TEMP_DIR/xray.log" 2>&1; do
+      probe_bad=$(sed -n "s/.*with tag c\([0-9][0-9]*\)-[0-9].*/\1/p;s/.*with tag $probe_prefix\([0-9][0-9]*\)-[0-9].*/\1/p" "$PROBE_TEMP_DIR/xray.log" | head -n 1)
+      if [ -z "$probe_bad" ] && [ "$probe_searched" = 0 ]; then
+        probe_searched=1
+        for probe_candidate in $(jq -r 'map(.index) | unique | .[]' "$probe_plan"); do
+          probe_filter "[$probe_candidate]" true "$probe_config" > "$PROBE_TEMP_DIR/single.json" || reply_error 'Could not assemble health check configuration'
+          xray run -test -c "$PROBE_TEMP_DIR/single.json" >/dev/null 2>&1 || probe_bad="$probe_bad $probe_candidate"
+        done
+      fi
+      [ -n "$probe_bad" ] || reply_error 'Xray rejected health check configuration'
+      for probe_candidate in $probe_bad; do
+        case "$probe_rejected" in *" $probe_candidate "*) reply_error 'Xray rejected health check configuration' ;; esac
+        probe_rejected="$probe_rejected$probe_candidate "
+        event_log WARN "$id" "configuration $((probe_candidate + 1)) was left out of the health check: Xray does not accept it"
+      done
+      probe_filter "[$(printf '%s' "$probe_rejected" | sed 's/^ *//;s/ *$//;s/  */,/g')]" false "$probe_config" > "$probe_config.tmp" &&
+        mv "$probe_config.tmp" "$probe_config" || reply_error 'Could not assemble health check configuration'
+      [ "$(jq -r --arg prefix "$probe_prefix" '[.outbounds[] | select(.tag | startswith($prefix))] | length' "$probe_config")" != 0 ] ||
+        reply_error 'Xray rejected health check configuration'
+    done
+    probe_rejected_json="[$(printf '%s' "$probe_rejected" | sed 's/^ *//;s/ *$//;s/  */,/g')]"
+    probe_total=$(jq -r --argjson rejected "$probe_rejected_json" 'map(select(.index as $i | $rejected | index($i) == null)) | length' "$probe_plan")
     xray run -c "$probe_config" > "$PROBE_TEMP_DIR/xray.log" 2>&1 &
     PROBE_XRAY_PID=$!
     probe_metrics=$PROBE_TEMP_DIR/metrics.json
@@ -1067,14 +1084,13 @@ EOF
     done
     [ "$probe_metrics_ready" = 1 ] || reply_error 'Xray health check could not start'
     probe_results=$PROBE_TEMP_DIR/results.json
-    jq -c --slurpfile plan "$probe_plan" --arg method "$probe_method" '
+    jq -c --slurpfile plan "$probe_plan" --arg method "$probe_method" --argjson rejected "$probe_rejected_json" '
       (.observatory // {}) as $observed |
-      [$plan[0][] |
-        ($observed[.tag] // null) as $result |
-        {index,
-         delay_ms: (if ($result.alive? // false) and (($result.delay? | type) == "number") and ($result.delay >= 0)
-                    then $result.delay else null end),
-         method: $method, source: "burst"}]
+      [$plan[0] | group_by(.index)[] |
+        .[0].index as $index |
+        ([.[] | $observed[.tag] | select(.alive? == true) | .delay | select(type == "number" and . >= 0)] | min) as $delay |
+        {index: $index, delay_ms: $delay, method: $method, source: "burst"} +
+        (if ($rejected | index($index)) != null then {error: "Ядро не принимает эту конфигурацию"} else {} end)]
     ' "$probe_metrics" > "$probe_results" 2>/dev/null || printf '[]\n' > "$probe_results"
     probe_store=$STATUS_DIR/$id.probes.json
     probe_store_tmp=$probe_store.tmp.$$
@@ -1091,7 +1107,8 @@ EOF
         reduce ($results[0][]?) as $result ($stored;
           ($fingerprints[$result.index | tostring]) as $fingerprint |
           if $fingerprint == null then . else
-            . + {($fingerprint): {delay_ms: $result.delay_ms, method: $result.method, source: $result.source, at: $at}}
+            . + {($fingerprint): ({delay_ms: $result.delay_ms, method: $result.method, source: $result.source, at: $at}
+                                  + (if $result.error then {error: $result.error} else {} end))}
           end)
         | to_entries | sort_by(-.value.at)[0:64] | from_entries
       ' > "$probe_store_tmp" 2>/dev/null; then
@@ -1104,7 +1121,7 @@ EOF
     probe_cleanup
     trap - 0 HUP INT TERM
     json_headers
-    jq -n --argjson results "$probe_reply" --argjson total "$probe_total" \
+    jq -n --argjson results "$probe_reply" --argjson total "$probe_configs_total" \
       '{ok:true,total:$total,results:$results}'
     ;;
   select)

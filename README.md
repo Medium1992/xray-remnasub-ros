@@ -199,13 +199,13 @@ The output of `xray run` is written to a size-capped file in `/dev/shm` and is a
 
 ### Automatic failover
 
-Off by default. When on, the container checks the active configuration on an interval with the same HTTP test the panel button runs. If it fails twice in a row, the fastest of the remaining live configurations is selected; if none answer, the container stays where it is and says so in the event log.
+Off by default. When on, the container checks the active configuration on an interval with an HTTP request, the way the Check all button does. For a configuration with a balancer its servers are checked, and one answer is enough to count it as live. If it fails twice in a row, the others are checked and the fastest live one is selected; if none answer, the container stays where it is and says so in the event log.
 
 Each check starts a separate core instance next to the running one, which is why the default interval is 300 seconds rather than tens.
 
 ## 🌍 Geodata
 
-Xray refreshes geodata itself. Its built-in scheduler honours `geodata.cron`, downloads through `geodata.outbound`, replaces the files transactionally, and hot-reloads them without a restart. The container does not touch an asset set that a running core owns.
+Xray refreshes geodata itself. Its built-in scheduler honours `geodata.cron`, downloads through `geodata.outbound`, replaces the files transactionally, and hot-reloads them without a restart. The container does not touch an asset set that a running core owns. Once an hour it removes the sets no built configuration refers to any more.
 
 What the container does own is the gap Xray leaves: if an asset file does not exist when the core starts, Xray neither downloads nor creates it — it simply fails to parse the configuration. So the container bootstraps missing assets before `xray run -test`, and only that. An existing file is never re-downloaded and never even touched.
 

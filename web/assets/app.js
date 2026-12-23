@@ -1288,6 +1288,7 @@ Xray перезапустится, соединения через роутер 
           delay_ms: entry.delay_ms,
           method: entry.method,
           source: entry.source,
+          error: entry.error,
         });
       });
       snapshot.forEach((config) => {

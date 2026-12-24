@@ -599,6 +599,19 @@
     restoreFocus();
   }
 
+  // Свой результат показывается, пока в контейнере нет более свежего: позже
+  // сервер могла перепроверить фоновая проверка failover.
+  function setProbeResult(key, fingerprint, result) {
+    ui.probes.set(key, { ...result, pending: false, seenAt: Number(model.probes?.[fingerprint]?.at) || 0 });
+  }
+
+  function currentProbe(key, fingerprint) {
+    const local = ui.probes.get(key);
+    const stored = model.probes?.[fingerprint];
+    if (!local || local.pending || !stored) return local || stored;
+    return Number(stored.at) > local.seenAt ? stored : local;
+  }
+
   function renderConfigRows(profile) {
     const configs = Array.isArray(model.configs) ? model.configs : [];
     if (!configs.length) return profile.source_present ? `<div class="subscription-configs"><div class="config-list-empty">Конфигурации появятся после проверки подписки</div></div>` : "";
@@ -613,13 +626,9 @@
         : Number(config.index) === Number(selectedIndex);
       const description = config.description && config.description !== config.name ? `<small>${escapeHtml(config.description)}</small>` : "";
       const probeKey = `${profile.id}:${config.fingerprint || config.index}`;
-      // Локальное состояние важнее сохранённого: пока проверка идёт, показываем
-      // именно её, а не прошлый результат из контейнера.
-      const probe = ui.probes.get(probeKey) || (model.probes || {})[config.fingerprint] || undefined;
-      const alive = Number(probe?.alive);
-      const total = Number(probe?.total);
+      const probe = currentProbe(probeKey, config.fingerprint);
       const delay = probe?.delay_ms == null ? Number.NaN : Number(probe.delay_ms);
-      const hasResult = probe && !probe.pending && !probe.error && (Number.isFinite(delay) || Number.isFinite(alive));
+      const hasResult = probe && !probe.pending && !probe.error && probe.delay_ms !== undefined;
       let probeLabel = "HTTP";
       let probeClass = "";
       if (probe?.pending) {
@@ -1245,16 +1254,13 @@ Xray перезапустится, соединения через роутер 
     renderSubscriptions();
     try {
       const result = await api("probe-config", { profile_id: profile.id, config_index: String(Number(config.index)) });
-      ui.probes.set(key, {
-        pending: false,
+      setProbeResult(key, config.fingerprint, {
         delay_ms: result.delay_ms,
-        alive: Number(result.alive),
-        total: Number(result.total),
         method: result.method,
         source: result.source,
       });
     } catch (error) {
-      ui.probes.set(key, { pending: false, error: error.message || String(error) });
+      setProbeResult(key, config.fingerprint, { error: error.message || String(error) });
       if (!quiet) toast(error.message || String(error), "error");
     } finally {
       cardsFingerprint = "";
@@ -1283,8 +1289,7 @@ Xray перезапустится, соединения через роутер 
       (result.results || []).forEach((entry) => {
         const config = byIndex.get(Number(entry.index));
         if (!config) return;
-        ui.probes.set(probeKeyOf(config), {
-          pending: false,
+        setProbeResult(probeKeyOf(config), config.fingerprint, {
           delay_ms: entry.delay_ms,
           method: entry.method,
           source: entry.source,
@@ -1294,14 +1299,14 @@ Xray перезапустится, соединения через роутер 
       snapshot.forEach((config) => {
         const probeKey = probeKeyOf(config);
         if (!ui.probes.get(probeKey)?.pending) return;
-        ui.probes.set(probeKey, { pending: false, error: "В конфигурации нет proxy-outbound для проверки" });
+        setProbeResult(probeKey, config.fingerprint, { error: "В конфигурации нет proxy-outbound для проверки" });
       });
       toast("HTTP-проверка завершена");
     } catch (error) {
       snapshot.forEach((config) => {
         const probeKey = probeKeyOf(config);
         if (!ui.probes.get(probeKey)?.pending) return;
-        ui.probes.set(probeKey, { pending: false, error: error.message || String(error) });
+        setProbeResult(probeKey, config.fingerprint, { error: error.message || String(error) });
       });
       toast(error.message || String(error), "error");
     } finally {

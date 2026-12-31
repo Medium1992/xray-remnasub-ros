@@ -199,7 +199,7 @@ The output of `xray run` is written to a size-capped file in `/dev/shm` and is a
 
 ### Automatic failover
 
-Off by default. When on, the container checks the active configuration on an interval with an HTTP request, the way the Check all button does. For a configuration with a balancer its servers are checked, and one answer is enough to count it as live. If the same configuration fails twice in a row, the others are checked and the fastest live one is selected. The switch counts only once the core runs with it: if the core does not accept it, the previous one stays and the next one is tried. If none answer, the container stays where it is and says so in the event log.
+Off by default. When on, the container checks the active configuration on an interval with an HTTP request, the way the Check all button does. For a configuration with a balancer its servers are checked, and one answer is enough to count it as live. If the same configuration fails twice in a row, the others are checked and the fastest live one is selected. A check that did not finish does not count as a failure. The switch counts only once the core runs with it: if the core does not accept it, the previous one stays and the next one is tried. If none answer, the container stays where it is and says so in the event log.
 
 Each check starts a separate core instance next to the running one, which is why the default interval is 300 seconds rather than tens.
 

@@ -91,4 +91,7 @@ def probe_request($default_url; $default_method; $default_timeout):
   else
     {url:$default_url,timeout:(($default_timeout | tostring) + "s"),wait_timeout:$default_timeout,method:$default_method}
   end) |
-  .url |= (if http_url then . else $default_url end);
+  .url |= (if http_url then . else $default_url end) |
+  # Дольше двух минут никто не ждёт, а отказ засчитывается только явный:
+  # ядро должно успеть сообщить о нём до конца ожидания.
+  if .wait_timeout >= 120 then .timeout = "120s" else . end;

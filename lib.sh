@@ -200,8 +200,64 @@ profile_runtime() {
   printf '%s/.metadata/runtime.json' "$runtime_metadata_dir"
 }
 profile_configs() {
-  configs_metadata_dir=$(profile_runtime_dir "$1") || return 1
-  printf '%s/.metadata/configs.json' "$configs_metadata_dir"
+  if configs_metadata_dir=$(profile_runtime_dir "$1"); then
+    printf '%s/.metadata/configs.json' "$configs_metadata_dir"
+    return 0
+  fi
+  # Ни одна сборка ещё не прошла: список с последней попытки нужен, чтобы в
+  # панели можно было выбрать другую конфигурацию.
+  configs_attempt_dir=$(profile_attempt_dir "$1") && [ -s "$configs_attempt_dir/configs.json" ] || return 1
+  printf '%s/configs.json' "$configs_attempt_dir"
+}
+profile_attempt_dir() { valid_profile_id "$1" && printf '%s/%s.attempt' "$RUNTIME_DIR" "$1"; }
+# Исходник, из которого собрана предыдущая версия: нужен откату.
+profile_previous_source() { valid_profile_id "$1" && printf '%s/%s.source.previous.gz' "$RUNTIME_DIR" "$1"; }
+# Выбор, который ещё не прошёл сборку. В профиль он попадает только вместе с
+# установленной версией, иначе после перезапуска контейнера собиралась бы
+# конфигурация, которую ядро уже отклонило.
+profile_pending_selection() { valid_profile_id "$1" && printf '%s/%s.selection' "$STATUS_DIR" "$1"; }
+
+source_sha256() { openssl dgst -sha256 "$1" 2>/dev/null | awk '{print $NF}'; }
+
+# Что должно быть выбрано: ожидающий выбор, а без него сохранённый в профиле.
+load_requested_selection() {
+  REQUESTED_PENDING=0
+  requested_file=$(profile_pending_selection "$1") || return 1
+  if [ -s "$requested_file" ]; then
+    REQUESTED_PENDING=1
+  else
+    requested_file=$(profile_path "$1") || return 1
+  fi
+  REQUESTED_INDEX=$(state_get "$requested_file" SELECTED_INDEX 0)
+  valid_number "$REQUESTED_INDEX" || REQUESTED_INDEX=0
+  REQUESTED_FINGERPRINT=$(state_get "$requested_file" SELECTED_FINGERPRINT)
+}
+
+save_pending_selection() {
+  pending_file=$(profile_pending_selection "$1") || return 1
+  printf 'SELECTED_INDEX=%s\nSELECTED_FINGERPRINT=%s\n' "$2" "$3" > "$pending_file.tmp.$$" &&
+    mv "$pending_file.tmp.$$" "$pending_file" || { rm -f "$pending_file.tmp.$$"; return 1; }
+}
+
+# Сборка не удалась: выбор, ради которого она шла, снимается. Если тем временем
+# выбрали что-то ещё, на тот выбор стоит своё задание.
+drop_failed_selection() {
+  lock_job "$1-selection" || return 1
+  if load_requested_selection "$1" && [ "$REQUESTED_PENDING" = 1 ] &&
+     [ "$REQUESTED_INDEX" = "${BUILD_REQUESTED_INDEX:-}" ] &&
+     [ "$REQUESTED_FINGERPRINT" = "${BUILD_REQUESTED_FINGERPRINT:-}" ]; then
+    rm -f "$(profile_pending_selection "$1")"
+  fi
+  unlock_job "$1-selection"
+}
+
+# Параметры, от которых зависит ответ провайдера. Серия отказов и скачанный
+# ответ относятся только к тем, с которыми ушёл запрос.
+request_signature() {
+  {
+    state_load "$1" URL_B64 HEADERS_B64 USE_PROFILE_HEADERS INSECURE_TLS
+    state_get "$STATE" GLOBAL_HEADERS_B64
+  } | sha256sum | cut -c1-16
 }
 
 discard_build_candidate() {
@@ -217,6 +273,8 @@ clear_profile_runtime() {
   clear_versions=$(profile_versions_dir "$clear_id") || return 1
   clear_previous=$(profile_previous_pointer "$clear_id") && rm -f "$clear_previous"
   forget_failed_runtime "$clear_id"
+  rm -f "$(profile_pending_selection "$clear_id")" "$(profile_previous_source "$clear_id")"
+  rm -rf "$(profile_attempt_dir "$clear_id")"
   clear_pointer_tmp=$clear_pointer.tmp.$$
   printf 'NONE\n' > "$clear_pointer_tmp" || return 1
   chmod 600 "$clear_pointer_tmp" 2>/dev/null || true
@@ -401,6 +459,25 @@ forget_failed_runtime() {
   rm -f "$forget_failed"
 }
 
+# Ручной повтор после отката: профиль уже описывает прежнюю конфигурацию,
+# поэтому упавшая снова ставится в ожидающий выбор. Печатает нужное задание:
+# если откатили и исходник подписки, его надо скачать заново.
+retry_failed_runtime() {
+  retry_file=$(failed_runtime_file "$1") || return 1
+  retry_job=build
+  if [ -s "$retry_file" ] && lock_job "$1-selection"; then
+    retry_index=$(state_get "$retry_file" SELECTED_INDEX)
+    retry_fingerprint=$(state_get "$retry_file" SELECTED_FINGERPRINT)
+    if valid_number "$retry_index" && [ -n "$retry_fingerprint" ]; then
+      save_pending_selection "$1" "$retry_index" "$retry_fingerprint" || true
+    fi
+    [ "$(state_get "$retry_file" SOURCE_SHA256)" = "$(source_sha256 "$(profile_source "$1")")" ] || retry_job=fetch
+    unlock_job "$1-selection"
+  fi
+  forget_failed_runtime "$1"
+  printf '%s' "$retry_job"
+}
+
 install_build_candidates_locked() {
   install_id=$1
   install_profile=$(profile_path "$install_id") || { BUILD_ERROR='Profile disappeared during installation'; return 1; }
@@ -417,9 +494,10 @@ install_build_candidates_locked() {
   install_version_previous=$install_version_file.previous.$$
   install_pointer_next=$install_pointer.next.$$
   install_had_version=0
-  install_current_index=$(state_get "$install_profile" SELECTED_INDEX 0)
-  valid_number "$install_current_index" || install_current_index=0
-  install_current_fingerprint=$(state_get "$install_profile" SELECTED_FINGERPRINT)
+  load_requested_selection "$install_id" || { BUILD_ERROR='Profile disappeared during installation'; return 1; }
+  install_current_index=$REQUESTED_INDEX
+  install_current_fingerprint=$REQUESTED_FINGERPRINT
+  install_pending=$REQUESTED_PENDING
   if [ "$install_current_index" != "${BUILD_REQUESTED_INDEX:-$install_current_index}" ] ||
      [ "$install_current_fingerprint" != "${BUILD_REQUESTED_FINGERPRINT:-$install_current_fingerprint}" ]; then
     BUILD_SUPERSEDED=1
@@ -436,6 +514,13 @@ install_build_candidates_locked() {
         return 3
       fi
     elif runtime_matches_candidate "$install_id"; then
+      if [ "$install_pending" = 1 ]; then
+        set_profile_selection "$install_profile" "$install_selected_index" "$install_selected_fingerprint" || {
+          BUILD_ERROR='Could not save selection'
+          return 1
+        }
+        rm -f "$(profile_pending_selection "$install_id")"
+      fi
       BUILD_UNCHANGED=1
       discard_build_candidate
       return 3
@@ -446,7 +531,7 @@ install_build_candidates_locked() {
     if [ -n "$install_failed_file" ] && [ -s "$install_failed_file" ]; then
       install_candidate_fingerprint=$(candidate_fingerprint "$BUILD_CANDIDATE_DIR" 2>/dev/null || true)
       if [ -n "$install_candidate_fingerprint" ] &&
-         [ "$install_candidate_fingerprint" = "$(cat "$install_failed_file" 2>/dev/null || true)" ]; then
+         [ "$install_candidate_fingerprint" = "$(state_get "$install_failed_file" FINGERPRINT)" ]; then
         discard_build_candidate
         BUILD_ERROR='This configuration already crashed Xray; apply it again by hand to retry'
         return 1
@@ -551,7 +636,8 @@ install_build_candidates_locked() {
     BUILD_ERROR='Could not activate validated Xray configuration'
     return 1
   fi
-  rm -f "$install_profile_previous" "$install_version_previous"
+  rm -f "$install_profile_previous" "$install_version_previous" "$(profile_pending_selection "$install_id")"
+  rm -rf "$(profile_attempt_dir "$install_id")"
   install_previous_pointer=$(profile_previous_pointer "$install_id") || install_previous_pointer=
   if [ -n "$install_previous_pointer" ]; then
     if [ -n "$install_target" ] && [ -n "$install_previous_version" ] &&
@@ -899,9 +985,10 @@ build_xray_config() {
   BUILD_ERROR=
   build_profile=$(profile_path "$build_id") || return 1
   build_source=${BUILD_SOURCE_OVERRIDE:-$(profile_source "$build_id")}
-  BUILD_REQUESTED_INDEX=$(state_get "$build_profile" SELECTED_INDEX 0)
-  valid_number "$BUILD_REQUESTED_INDEX" || BUILD_REQUESTED_INDEX=0
-  BUILD_REQUESTED_FINGERPRINT=$(state_get "$build_profile" SELECTED_FINGERPRINT)
+  load_requested_selection "$build_id" || return 1
+  BUILD_REQUESTED_INDEX=$REQUESTED_INDEX
+  BUILD_REQUESTED_FINGERPRINT=$REQUESTED_FINGERPRINT
+  build_requested_pending=$REQUESTED_PENDING
   # Воркер заданий и воркер проверки оверрайдов — подшеллы PID 1, и $$ у них
   # общий. Без своей метки они собирали кандидата в одном каталоге, и проверка,
   # закончившись, удаляла его из-под рабочей сборки.
@@ -1062,6 +1149,15 @@ build_xray_config() {
   if [ -n "$build_requested_fingerprint" ]; then
     build_matched=$(jq -r --arg fingerprint "$build_requested_fingerprint" '.[] | select(.fingerprint == $fingerprint) | .index' "$build_metadata/configs.unselected.json" | head -n1)
   fi
+  # Выбранной только что конфигурации в новой версии подписки уже нет. Под её
+  # номером теперь может стоять другой сервер, поэтому остаётся прежняя.
+  if [ -z "$build_matched" ] && [ "$build_requested_pending" = 1 ]; then
+    build_requested_index=$(state_get "$build_profile" SELECTED_INDEX 0)
+    build_requested_fingerprint=$(state_get "$build_profile" SELECTED_FINGERPRINT)
+    [ -z "$build_requested_fingerprint" ] ||
+      build_matched=$(jq -r --arg fingerprint "$build_requested_fingerprint" '.[] | select(.fingerprint == $fingerprint) | .index' "$build_metadata/configs.unselected.json" | head -n1)
+    build_event WARN "$build_id" 'the chosen configuration is no longer in the subscription; the previous choice is kept'
+  fi
   if valid_number "$build_matched" && [ "$build_matched" -lt "$build_count" ]; then
     build_selected=$build_matched
   elif valid_number "$build_requested_index" && [ "$build_requested_index" -lt "$build_count" ]; then
@@ -1075,6 +1171,13 @@ build_xray_config() {
     return 1
   fi
   rm -f "$build_metadata/configs.unselected.json"
+  if [ "${BUILD_QUIET:-0}" != 1 ] && [ -z "${BUILD_SOURCE_OVERRIDE:-}" ] &&
+     ! profile_runtime_dir "$build_id" >/dev/null 2>&1; then
+    build_attempt_dir=$(profile_attempt_dir "$build_id")
+    mkdir -p "$build_attempt_dir" &&
+      cp "$build_metadata/configs.json" "$build_metadata/source.sha256" "$build_attempt_dir/" ||
+      rm -rf "$build_attempt_dir"
+  fi
 
   # Входы контейнер ставит свои, но настройки sniffing у них по умолчанию те,
   # что автор подписки задал своим: destOverride, исключения доменов, routeOnly.
@@ -1265,21 +1368,17 @@ build_xray_config() {
   # Защита от петли через fakedns. Фейковый адрес, который ядро не сопоставило
   # с доменом (кэш пула вытеснен, перезапуск ядра), иначе ушёл бы в proxy как
   # обычный IP. Сопоставленный сюда не попадает: sniffing fakedns подменяет
-  # назначение на домен даже при routeOnly (app/dispatcher/default.go). Пул,
-  # который подписка уже отправляет в blackhole, не дублируется.
+  # назначение на домен даже при routeOnly (app/dispatcher/default.go). Своё
+  # правило ставится первым всегда: правило подписки на тот же пул может
+  # касаться одного протокола, иметь условия или стоять после правила на proxy.
   if [ "$FAKEDNS_GUARD_ENABLED" = 1 ] && [ "$build_fakedns_pools" != '[]' ]; then
-    build_guard_plan=$(jq -c --argjson pools "$build_fakedns_pools" '
+    build_guard_plan=$(jq -c '
         [(.outbounds // [])[]? | select(type == "object" and
            ((.protocol? // "") | tostring | ascii_downcase) == "blackhole" and
            (.tag? | type) == "string" and (.tag | length) > 0) | .tag] as $blocks |
-        [(.routing.rules? // [])[]? | select(type == "object" and
-           ((.outboundTag? // "") as $tag | $blocks | index($tag)) != null) |
-         (.ip? // []) | if type == "array" then .[] else . end] as $dropped |
-        {block: ($blocks[0] // null),
-         missing: [$pools[] | . as $pool | select(($dropped | index($pool)) == null)]}
+        {block: ($blocks[0] // null)}
       ' "$BUILD_CANDIDATE_DIR/10-subscription.json" 2>/dev/null) || build_guard_plan=
-    build_guard_missing=$(printf '%s' "$build_guard_plan" | jq -c '.missing // []' 2>/dev/null || printf '[]')
-    if [ -n "$build_guard_plan" ] && [ "$build_guard_missing" != '[]' ]; then
+    if [ -n "$build_guard_plan" ]; then
       build_guard_block=$(printf '%s' "$build_guard_plan" | jq -r '.block // empty')
       build_guard_own=0
       if [ -z "$build_guard_block" ]; then
@@ -1293,7 +1392,7 @@ build_xray_config() {
         build_guard_own=1
       fi
       build_guard_tmp=$RUNTIME_DIR/$build_id.fakedns-guard.$build_tag.json
-      if ! jq --arg block "$build_guard_block" --argjson own "$build_guard_own" --argjson pools "$build_guard_missing" '
+      if ! jq --arg block "$build_guard_block" --argjson own "$build_guard_own" --argjson pools "$build_fakedns_pools" '
            (if $own == 1 then .outbounds = ((.outbounds // []) + [{tag:$block,protocol:"blackhole"}]) else . end) |
            .routing = ((.routing // {}) |
              .rules = ([{ip:$pools,network:"tcp,udp",outboundTag:$block}] + (.rules // [])))
@@ -1304,7 +1403,7 @@ build_xray_config() {
         discard_build_candidate
         return 1
       fi
-      build_event INFO "$build_id" "fakedns pools $(printf '%s' "$build_guard_missing" | jq -r 'join(", ")') routed to $build_guard_block: an unmapped fake address must not reach a proxy"
+      build_event INFO "$build_id" "fakedns pools $(printf '%s' "$build_fakedns_pools" | jq -r 'join(", ")') routed to $build_guard_block: an unmapped fake address must not reach a proxy"
     fi
   fi
 

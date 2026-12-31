@@ -195,6 +195,15 @@ response_status_line() {
   awk '/^[[:space:]]*HTTP\/[0-9.]+[[:space:]]+[0-9][0-9][0-9]/ {sub(/^[[:space:]]*/, ""); line=$0} END {print line}' "$1"
 }
 
+# Значения печатаются только у заголовков, по которым разбирают ответ
+# провайдера. В остальных бывают ключи и токены, а журнал виден в RouterOS.
+loggable_header() {
+  case "$(printf '%s' "${1%%:*}" | tr '[:upper:]' '[:lower:]')" in
+    x-hwid|x-device-os|x-ver-os|x-device-model|user-agent) printf '%s' "$1" ;;
+    *) printf '%s: ***' "${1%%:*}" ;;
+  esac
+}
+
 fetch_profile() {
   fetch_id=$1
   FETCH_CANDIDATE=
@@ -204,6 +213,7 @@ fetch_profile() {
   FETCH_BYTES=0
   FETCH_SHA256=
   fetch_profile_file=$(profile_path "$fetch_id") || return 1
+  FETCH_SIGNATURE=$(request_signature "$fetch_profile_file")
   fetch_url=$(b64_decode "$(state_get "$fetch_profile_file" URL_B64)")
   fetch_timeout=$(state_get "$fetch_profile_file" TIMEOUT_SECONDS 30)
   fetch_insecure=$(state_get "$fetch_profile_file" INSECURE_TLS 0)
@@ -214,7 +224,7 @@ fetch_profile() {
   fetch_sent_headers=
   while IFS= read -r header; do
     [ -n "$header" ] || continue
-    fetch_sent_headers="${fetch_sent_headers:+$fetch_sent_headers; }$header"
+    fetch_sent_headers="${fetch_sent_headers:+$fetch_sent_headers; }$(loggable_header "$header")"
     header_name=${header%%:*}
     header_value=${header#*:}
     header_value=$(printf '%s' "$header_value" | sed 's/^[[:space:]]*//')
@@ -226,9 +236,8 @@ fetch_profile() {
 $(effective_headers "$fetch_profile_file")
 EOF
   [ "$fetch_insecure" = 1 ] && set -- "$@" --no-check-certificate
-  # В журнал уходит ровно то, что получит провайдер: ответ Remnawave зависит от
-  # заголовков, и без этой строки «почему пришло не то» не разобрать — её можно
-  # один в один повторить через curl -H.
+  # Ответ Remnawave зависит от заголовков, и без этой строки «почему пришло не
+  # то» не разобрать.
   event_log INFO "$fetch_id" "request headers: ${fetch_sent_headers:-(none)}"
   fetch_policy_status=
   fetch_denied_file=$STATUS_DIR/$fetch_id.denied
@@ -243,10 +252,12 @@ EOF
         # разовый 403 от защиты перед панелью и её короткий сбой. Работающую
         # конфигурацию снимаем только после третьего отказа подряд; повторы
         # при этом идут раз в пять минут, а не по интервалу обновления.
-        fetch_denied=$(cat "$fetch_denied_file" 2>/dev/null || printf 0)
+        # Другой адрес или заголовки начинают серию заново.
+        fetch_denied=$(cat "$fetch_denied_file" 2>/dev/null || true)
+        case "$fetch_denied" in *" $FETCH_SIGNATURE") fetch_denied=${fetch_denied%% *} ;; *) fetch_denied=0 ;; esac
         valid_number "$fetch_denied" || fetch_denied=0
         fetch_denied=$((fetch_denied + 1))
-        printf '%s\n' "$fetch_denied" > "$fetch_denied_file" 2>/dev/null || true
+        printf '%s %s\n' "$fetch_denied" "$FETCH_SIGNATURE" > "$fetch_denied_file" 2>/dev/null || true
         if [ "$fetch_denied" -lt 3 ] && profile_runtime_dir "$fetch_id" >/dev/null 2>&1; then
           FETCH_ERROR="Subscription access denied (HTTP $fetch_policy_status), refusal $fetch_denied of 3 in a row; the working configuration is kept until the third one"
           rm -f "$fetch_tmp" "$fetch_log"
@@ -255,6 +266,7 @@ EOF
         printf '[]\n' > "$fetch_tmp"
         ;;
       *)
+        rm -f "$fetch_denied_file"
         if [ "${FETCH_BYTES:-0}" -ge 16777216 ]; then FETCH_ERROR='Subscription is larger than 16 MiB'; else FETCH_ERROR=$(tail -n 2 "$fetch_log" | tr '\n' ' ' | head -c 2048); fi
         rm -f "$fetch_tmp" "$fetch_log"
         return 1
@@ -410,6 +422,34 @@ process_checks() {
   done
 }
 
+# Прежний исходник хранится, пока жива собранная из него версия: при откате он
+# возвращается на место, иначе после перезапуска контейнера снова собиралась бы
+# версия подписки, на которой ядро падало.
+keep_previous_source() {
+  keep_id=$1 keep_file=$2
+  [ -s "$keep_file" ] || return 0
+  keep_sha=$(source_sha256 "$keep_file")
+  keep_versions=$(profile_versions_dir "$keep_id") || return 0
+  for keep_pointer in "$(profile_previous_pointer "$keep_id")" "$(profile_active_pointer "$keep_id")"; do
+    keep_version=$(cat "$keep_pointer" 2>/dev/null || true)
+    case "$keep_version" in ''|NONE|*[!0-9A-Za-z._-]*) continue ;; esac
+    [ "$(cat "$keep_versions/$keep_version/.metadata/source.sha256" 2>/dev/null || true)" = "$keep_sha" ] || continue
+    keep_target=$(profile_previous_source "$keep_id") || return 0
+    gzip -c "$keep_file" > "$keep_target.tmp" && mv "$keep_target.tmp" "$keep_target" || rm -f "$keep_target.tmp"
+    return 0
+  done
+}
+
+# Неудачное скачивание или негодный новый ответ не отменяют выбор: он ещё может
+# собраться из прежнего исходника.
+settle_failed_job() {
+  if [ "$2" = fetch ] && [ -s "$(profile_pending_selection "$1")" ] && [ -s "$(profile_source "$1")" ]; then
+    queue_job "$1" build || true
+  else
+    drop_failed_selection "$1" || true
+  fi
+}
+
 process_jobs() {
   adopt_self_pid
   while :; do
@@ -451,9 +491,17 @@ process_jobs() {
           install_ok=1
           install_superseded=0
           install_unchanged=0
+          install_retry=build
           if [ "$action" = fetch ]; then
             if lock_job "$id-selection"; then
-              if [ -f "$(profile_path "$id" 2>/dev/null)" ]; then
+              if [ ! -f "$(profile_path "$id" 2>/dev/null)" ]; then
+                BUILD_ERROR='Profile disappeared during installation'
+                install_ok=0
+              elif [ "$(request_signature "$(profile_path "$id")")" != "$FETCH_SIGNATURE" ]; then
+                # Пока шёл запрос, сменили адрес или заголовки: ответ уже чужой.
+                install_superseded=1
+                install_retry=fetch
+              else
                 install_source=$(profile_source "$id")
                 install_meta=$(profile_meta "$id")
                 install_source_backup=$RUNTIME_DIR/$id.source.previous.$$
@@ -496,11 +544,9 @@ process_jobs() {
                     rm -f "$install_meta" "$install_meta_backup"
                   fi
                 else
+                  cmp -s "$install_source_backup" "$install_source" || keep_previous_source "$id" "$install_source_backup"
                   rm -f "$install_source_backup" "$install_meta_backup"
                 fi
-              else
-                BUILD_ERROR='Profile disappeared during installation'
-                install_ok=0
               fi
               unlock_job "$id-selection"
             else
@@ -522,7 +568,7 @@ process_jobs() {
             discard_build_candidate
             rm -f "${FETCH_CANDIDATE:-}" "${FETCH_META_CANDIDATE:-}"
             event_log INFO "$id" 'obsolete configuration build discarded'
-            [ -f "$JOBS_DIR/$id.job" ] || queue_job "$id" build || true
+            [ -f "$JOBS_DIR/$id.job" ] || queue_job "$id" "$install_retry" || true
             continue
           elif [ "$install_ok" = 1 ]; then
             job_http=$(state_get "$(profile_meta "$id")" HTTP_STATUS)
@@ -556,6 +602,7 @@ process_jobs() {
             job_bytes=$FETCH_BYTES; [ "$action" = fetch ] || job_bytes=$(state_get "$(profile_meta "$id")" BYTES 0)
             set_final_status "$id" error "$BUILD_ERROR" install "$action" "$job_started" "$(date +%s)" "$job_http" "$job_http_line" "$job_bytes"
             event_log ERROR "$id" "$BUILD_ERROR"
+            settle_failed_job "$id" "$action"
           fi
         else
           unset BUILD_SOURCE_OVERRIDE BUILD_DEFER_INSTALL
@@ -568,11 +615,13 @@ process_jobs() {
           job_bytes=$FETCH_BYTES; [ "$action" = fetch ] || job_bytes=$(state_get "$(profile_meta "$id")" BYTES 0)
           set_final_status "$id" error "$BUILD_ERROR" validation "$action" "$job_started" "$(date +%s)" "$job_http" "$job_http_line" "$job_bytes" "$job_validation"
           event_log ERROR "$id" "$BUILD_ERROR"
+          settle_failed_job "$id" "$action"
         fi
       else
         printf '%s\n' "$FETCH_ERROR" > "$ERRORS_DIR/$id.txt"
         set_final_status "$id" error "$FETCH_ERROR" download "$action" "$job_started" "$(date +%s)" "${FETCH_HTTP_STATUS:-}" "${FETCH_HTTP_LINE:-}" "${FETCH_BYTES:-0}"
         event_log ERROR "$id" "$FETCH_ERROR"
+        settle_failed_job "$id" "$action"
       fi
     done
     sleep 0.2
@@ -635,7 +684,7 @@ EOF
       # Провайдер отказал, но рабочая конфигурация пока оставлена: перепроверяем
       # быстро, чтобы отозванная подписка не жила ещё несколько интервалов.
       case "$(cat "$STATUS_DIR/$id.denied" 2>/dev/null || true)" in
-        1|2) [ "$interval" -le 300 ] || interval=300 ;;
+        '1 '*|'2 '*) [ "$interval" -le 300 ] || interval=300 ;;
       esac
       { read -r refresh_state
         read -r refresh_action
@@ -890,7 +939,12 @@ rollback_runtime_version() {
     rollback_fingerprint=$(candidate_fingerprint "$rollback_versions/$rollback_current" 2>/dev/null || true)
     rollback_failed_file=$(failed_runtime_file "$ACTIVE_PROFILE_ID") || rollback_failed_file=
     if [ -n "$rollback_fingerprint" ] && [ -n "$rollback_failed_file" ]; then
-      printf '%s\n' "$rollback_fingerprint" > "$rollback_failed_file.tmp.$$" &&
+      {
+        printf 'FINGERPRINT=%s\n' "$rollback_fingerprint"
+        printf 'SOURCE_SHA256=%s\n' "$(cat "$rollback_versions/$rollback_current/.metadata/source.sha256" 2>/dev/null || true)"
+        jq -r 'first(.[] | select(.selected == true)) | "SELECTED_INDEX=\(.index)\nSELECTED_FINGERPRINT=\(.fingerprint)"' \
+          "$rollback_versions/$rollback_current/.metadata/configs.json" 2>/dev/null || true
+      } > "$rollback_failed_file.tmp.$$" &&
         mv "$rollback_failed_file.tmp.$$" "$rollback_failed_file" || rm -f "$rollback_failed_file.tmp.$$"
     fi
   fi
@@ -901,6 +955,25 @@ rollback_runtime_version() {
     return 1
   fi
   rm -f "$rollback_previous_pointer"
+  # Профиль должен описывать то, что работает: после перезапуска контейнера
+  # конфигурация собирается по нему заново.
+  rollback_metadata=$rollback_versions/$rollback_previous/.metadata
+  rollback_selection=$(jq -r 'first(.[] | select(.selected == true)) | "\(.index) \(.fingerprint)"' "$rollback_metadata/configs.json" 2>/dev/null || true)
+  if [ -n "$rollback_selection" ]; then
+    set_profile_selection "$(profile_path "$ACTIVE_PROFILE_ID")" "${rollback_selection%% *}" "${rollback_selection#* }" ||
+      event_log ERROR "$ACTIVE_PROFILE_ID" 'could not restore the selected configuration after the rollback'
+  fi
+  rollback_source=$(profile_source "$ACTIVE_PROFILE_ID")
+  rollback_source_sha=$(cat "$rollback_metadata/source.sha256" 2>/dev/null || true)
+  if [ -n "$rollback_source_sha" ] && [ "$(source_sha256 "$rollback_source")" != "$rollback_source_sha" ]; then
+    rollback_source_tmp=$RUNTIME_DIR/$ACTIVE_PROFILE_ID.source.rollback.$$
+    if gunzip -c "$(profile_previous_source "$ACTIVE_PROFILE_ID")" > "$rollback_source_tmp" 2>/dev/null &&
+       [ "$(source_sha256 "$rollback_source_tmp")" = "$rollback_source_sha" ] &&
+       atomic_replace "$rollback_source_tmp" "$rollback_source"; then :; else
+      rm -f "$rollback_source_tmp"
+      event_log ERROR "$ACTIVE_PROFILE_ID" 'could not restore the subscription source after the rollback'
+    fi
+  fi
   rollback_version_file=$STATUS_DIR/$ACTIVE_PROFILE_ID.version
   rollback_version=$(cat "$rollback_version_file" 2>/dev/null || printf 0)
   valid_number "$rollback_version" || rollback_version=0
@@ -1373,11 +1446,41 @@ $api_body
 API_REQUEST_BODY
 }
 
+# Чем кончилось переключение: switched, rejected, changed (выбрали другое) или
+# timeout. Сборка может ждать скачивания geodata, поэтому срок большой.
+failover_outcome() {
+  outcome_id=$1 outcome_active=$2 outcome_target=$3 outcome_since=$4
+  outcome_deadline=$(($(date +%s) + 300))
+  while [ "$(date +%s)" -lt "$outcome_deadline" ]; do
+    sleep 1
+    [ ! -s "$(profile_pending_selection "$outcome_id")" ] && [ ! -f "$JOBS_DIR/$outcome_id.job" ] || continue
+    case "$(state_get "$STATUS_DIR/$outcome_id.conf" STATE)" in queued|working) continue ;; esac
+    load_settings
+    [ "$ACTIVE_PROFILE_ID" = "$outcome_id" ] && [ "$RUN_ENABLED" = 1 ] || { printf changed; return; }
+    # Прежний выбор вернулся: либо сборка не прошла, либо ядро с новой
+    # конфигурацией не поднялось и сработал откат.
+    case "$(state_get "$(profile_path "$outcome_id")" SELECTED_FINGERPRINT)" in
+      "$outcome_target") ;;
+      "$outcome_active") printf rejected; return ;;
+      *) printf changed; return ;;
+    esac
+    outcome_updated=$(state_get "$CORE_STATUS" UPDATED 0)
+    valid_number "$outcome_updated" || outcome_updated=0
+    if [ "$(state_get "$CORE_STATUS" STATE)" = running ] && [ "$outcome_updated" -ge "$outcome_since" ]; then
+      printf switched
+      return
+    fi
+  done
+  printf timeout
+}
+
 failover_worker() {
   adopt_self_pid
   failover_failures=0
   failover_profile=
   failover_broken=0
+  failover_rejected=
+  failover_rejected_key=
   while :; do
     sleep 15
     load_settings
@@ -1389,52 +1492,95 @@ failover_worker() {
     failover_profile=$ACTIVE_PROFILE_ID
     failover_pid=$(cat "$RUNTIME_DIR/xray.pid" 2>/dev/null || true)
     valid_number "$failover_pid" && kill -0 "$failover_pid" 2>/dev/null || continue
-    [ ! -f "$JOBS_DIR/$ACTIVE_PROFILE_ID.job" ] || continue
+    [ ! -f "$JOBS_DIR/$failover_profile.job" ] && [ ! -s "$(profile_pending_selection "$failover_profile")" ] || continue
     failover_last=$(cat "$RUNTIME_DIR/failover.at" 2>/dev/null || printf 0)
     valid_number "$failover_last" || failover_last=0
     failover_now=$(date +%s)
     [ $((failover_now - failover_last)) -ge "$FAILOVER_INTERVAL_SECONDS" ] || continue
     printf '%s\n' "$failover_now" > "$RUNTIME_DIR/failover.at"
-    failover_selected=$(state_get "$(profile_path "$ACTIVE_PROFILE_ID")" SELECTED_INDEX 0)
-    valid_number "$failover_selected" || failover_selected=0
+    failover_index=$(state_get "$(profile_path "$failover_profile")" SELECTED_INDEX 0)
+    valid_number "$failover_index" || failover_index=0
+    failover_active=$(state_get "$(profile_path "$failover_profile")" SELECTED_FINGERPRINT)
     # Пока выбранная отвечает, проверяется только она. Остальные нужны, когда
     # подошло время выбирать замену.
-    failover_request="profile_id=$ACTIVE_PROFILE_ID"
-    [ "$failover_failures" -ge 1 ] || failover_request="$failover_request&config_index=$failover_selected"
+    failover_request="profile_id=$failover_profile"
+    [ "$failover_failures" -ge 1 ] || failover_request="$failover_request&config_index=$failover_index"
     failover_results=$(api_call probe-all "$failover_request" 2>/dev/null || true)
     if ! printf '%s' "$failover_results" | jq -e '.ok == true' >/dev/null 2>&1; then
       failover_error=$(printf '%s' "$failover_results" | jq -r '.error // empty' 2>/dev/null || true)
       [ "$failover_broken" = 1 ] ||
-        event_log ERROR "$ACTIVE_PROFILE_ID" "automatic failover could not run its health check: ${failover_error:-no answer}"
+        event_log ERROR "$failover_profile" "automatic failover could not run its health check: ${failover_error:-no answer}"
       failover_broken=1
       continue
     fi
     failover_broken=0
-    failover_alive_now=$(printf '%s' "$failover_results" | jq -r --argjson index "$failover_selected"       '[.results[]? | select(.index == $index) | select(.delay_ms != null)] | length' 2>/dev/null || printf 0)
-    valid_number "$failover_alive_now" || failover_alive_now=0
-    if [ "$failover_alive_now" != 0 ]; then
-      [ "$failover_failures" = 0 ] || event_log INFO "$ACTIVE_PROFILE_ID" 'active configuration answers again'
-      failover_failures=0
-      continue
-    fi
+    # Номер строки мог достаться другому серверу, если подписка обновилась во
+    # время проверки, поэтому всё сверяется по отпечатку.
+    failover_state=$(printf '%s' "$failover_results" | jq -r --arg active "$failover_active" '
+      [.results[]? | select(.fingerprint == $active)] |
+      if length == 0 then "unknown" elif any(.[]; .delay_ms != null) then "alive" else "dead" end' 2>/dev/null || true)
+    case "$failover_state" in
+      alive)
+        [ "$failover_failures" = 0 ] || event_log INFO "$failover_profile" 'active configuration answers again'
+        failover_failures=0
+        continue
+        ;;
+      dead) ;;
+      *) continue ;;
+    esac
     failover_failures=$((failover_failures + 1))
-    event_log INFO "$ACTIVE_PROFILE_ID"       "active configuration did not answer the health check ($failover_failures in a row)"
+    event_log INFO "$failover_profile" "active configuration did not answer the health check ($failover_failures in a row)"
     [ "$failover_failures" -ge 2 ] || continue
-    # Самая быстрая из живых, кроме текущей: переключаться на такую же мёртвую
-    # смысла нет, а порядок в подписке ничего не обещает.
-    failover_target=$(printf '%s' "$failover_results" | jq -r --argjson index "$failover_selected"       '[.results[]? | select(.index != $index) | select(.delay_ms != null)] | sort_by(.delay_ms) | first | .index // empty' 2>/dev/null || true)
-    if ! valid_number "$failover_target"; then
-      event_log ERROR "$ACTIVE_PROFILE_ID" 'no other configuration answers either; staying on the current one'
-      failover_failures=0
+    failover_failures=0
+    # Отвергнутые ядром не пробуются снова, пока не сменились подписка или
+    # настройки: сборка на роутере дорогая, а падение ядра рвёт соединения.
+    failover_key=$(cat "$(profile_source "$failover_profile")" "$STATE" 2>/dev/null | sha256sum | cut -c1-16)
+    [ "$failover_key" = "$failover_rejected_key" ] || failover_rejected=
+    failover_rejected_key=$failover_key
+    # Сначала самая быстрая из живых: порядок в подписке ничего не обещает.
+    failover_candidates=$(printf '%s' "$failover_results" | jq -r --arg active "$failover_active" '
+      [.results[]? | select(.fingerprint != $active and .fingerprint != null and .delay_ms != null)] |
+      sort_by(.delay_ms) | .[] | "\(.index) \(.fingerprint)"' 2>/dev/null || true)
+    if [ -z "$failover_candidates" ]; then
+      event_log ERROR "$failover_profile" 'no other configuration answers either; staying on the current one'
       continue
     fi
-    if printf '%s' "$(api_call select-config "profile_id=$ACTIVE_PROFILE_ID&config_index=$failover_target")" |
-       jq -e '.ok == true' >/dev/null 2>&1; then
-      event_log INFO "$ACTIVE_PROFILE_ID" "switched to configuration $((failover_target + 1)) automatically"
-    else
-      event_log ERROR "$ACTIVE_PROFILE_ID" 'could not switch the configuration automatically'
-    fi
-    failover_failures=0
+    failover_done=0
+    while read -r failover_target failover_fingerprint; do
+      case " $failover_rejected " in *" $failover_fingerprint "*) continue ;; esac
+      failover_since=$(date +%s)
+      failover_reply=$(api_call select-config "profile_id=$failover_profile&config_index=$failover_target&config_fingerprint=$failover_fingerprint&active_fingerprint=$failover_active")
+      if ! printf '%s' "$failover_reply" | jq -e '.ok == true' >/dev/null 2>&1; then
+        failover_error=$(printf '%s' "$failover_reply" | jq -r '.error // empty' 2>/dev/null || true)
+        event_log WARN "$failover_profile" "could not switch the configuration automatically: ${failover_error:-no answer}"
+        failover_done=1
+        break
+      fi
+      event_log INFO "$failover_profile" "switching to configuration $((failover_target + 1)) automatically"
+      case "$(failover_outcome "$failover_profile" "$failover_active" "$failover_fingerprint" "$failover_since")" in
+        switched)
+          event_log INFO "$failover_profile" "switched to configuration $((failover_target + 1)) automatically"
+          failover_done=1
+          ;;
+        rejected)
+          event_log WARN "$failover_profile" "Xray does not run with configuration $((failover_target + 1)); it is skipped until the subscription or the settings change"
+          failover_rejected="$failover_rejected $failover_fingerprint"
+          ;;
+        changed)
+          event_log INFO "$failover_profile" 'automatic switching stopped: the selection was changed'
+          failover_done=1
+          ;;
+        *)
+          event_log ERROR "$failover_profile" "configuration $((failover_target + 1)) is still not running; automatic switching stopped"
+          failover_done=1
+          ;;
+      esac
+      [ "$failover_done" = 0 ] || break
+    done <<EOF
+$failover_candidates
+EOF
+    [ "$failover_done" = 1 ] ||
+      event_log ERROR "$failover_profile" 'other configurations answer, but Xray does not run with them; staying on the current one'
   done
 }
 

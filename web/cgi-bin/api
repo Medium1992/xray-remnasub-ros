@@ -76,7 +76,7 @@ probe_filter() {
   ' "$3"
 }
 
-probe_cleanup() {
+probe_stop_core() {
   if [ -n "$PROBE_XRAY_PID" ] && kill -0 "$PROBE_XRAY_PID" 2>/dev/null; then
     kill -TERM "$PROBE_XRAY_PID" 2>/dev/null || true
     probe_stop_attempt=0
@@ -89,6 +89,11 @@ probe_cleanup() {
     fi
   fi
   [ -z "$PROBE_XRAY_PID" ] || wait "$PROBE_XRAY_PID" 2>/dev/null || true
+  PROBE_XRAY_PID=
+}
+
+probe_cleanup() {
+  probe_stop_core
   if [ -n "$PROBE_ASSET_LEASE_DIR" ]; then
     /scripts/geodata.sh lease-release "$PROBE_ASSET_LEASE_DIR" "$$" >/dev/null 2>&1 || true
   fi
@@ -97,7 +102,6 @@ probe_cleanup() {
     rm -f "$PROBE_LOCK_PATH/pid"
     rmdir "$PROBE_LOCK_PATH" 2>/dev/null || true
   fi
-  PROBE_XRAY_PID=
   PROBE_TEMP_DIR=
   PROBE_LOCK_PATH=
   PROBE_ASSET_LEASE_DIR=
@@ -659,10 +663,9 @@ EOF
       job=fetch
     else
       [ -s "$(profile_source "$id")" ] || reply_error 'Download the subscription first'
-      job=build
-      # Пересборку просит человек, а не расписание: если ядро на этой
-      # конфигурации уже падало, он вправе попробовать снова.
-      forget_failed_runtime "$id"
+      # Пересборку просит человек, а не расписание: если ядро на какой-то
+      # конфигурации уже падало, он вправе попробовать её снова.
+      job=$(retry_failed_runtime "$id") || reply_error 'Could not queue job'
     fi
     queue_job "$id" "$job" || reply_error 'Could not queue job'
     json_headers; printf '{"ok":true}\n'
@@ -676,24 +679,43 @@ EOF
       reply_error 'Profile not found'
     fi
     configs=$(profile_configs "$id")
-    selected_fingerprint=$(jq -r --argjson selected "$selected" '.[] | select(.index == $selected) | .fingerprint // empty' "$configs" 2>/dev/null | head -n1)
-    if [ -z "$selected_fingerprint" ]; then
+    # Номер строки действителен только для той версии подписки, которую видел
+    # вызывающий. С отпечатком нужная конфигурация находится и после
+    # перестановки, а если её больше нет, ничего не меняется.
+    wanted_fingerprint=$(form_value config_fingerprint)
+    selected_entry=$(jq -r --argjson selected "$selected" --arg wanted "$wanted_fingerprint" '
+      if $wanted == "" then map(select(.index == $selected))
+      else map(select(.fingerprint == $wanted)) | sort_by(.index != $selected) end |
+      first // empty | "\(.index) \(.fingerprint // "")"' "$configs" 2>/dev/null)
+    selected=${selected_entry%% *}
+    selected_fingerprint=${selected_entry#* }
+    if ! valid_number "$selected" || [ -z "$selected_fingerprint" ]; then
       unlock_job "$id-selection"
       reply_error 'Configuration not found'
     fi
-    previous_index=$(state_get "$profile" SELECTED_INDEX 0); valid_number "$previous_index" || previous_index=0
-    previous_fingerprint=$(state_get "$profile" SELECTED_FINGERPRINT)
-    if [ "$previous_index" = "$selected" ] && [ "$previous_fingerprint" = "$selected_fingerprint" ]; then
+    load_requested_selection "$id"
+    expected_fingerprint=$(form_value active_fingerprint)
+    if [ -n "$expected_fingerprint" ] && [ "$REQUESTED_FINGERPRINT" != "$expected_fingerprint" ]; then
+      unlock_job "$id-selection"
+      reply_error 'The selection has changed since the check'
+    fi
+    if [ "$REQUESTED_INDEX" = "$selected" ] && [ "$REQUESTED_FINGERPRINT" = "$selected_fingerprint" ]; then
       unlock_job "$id-selection"
       json_headers; printf '{"ok":true,"changed":false,"queued":""}\n'
       exit 0
     fi
-    if ! set_profile_selection "$profile" "$selected" "$selected_fingerprint"; then
+    # Выбор руками снимает запрет на упавшую конфигурацию, автоматический нет.
+    [ -n "$expected_fingerprint" ] || forget_failed_runtime "$id"
+    if ! save_pending_selection "$id" "$selected" "$selected_fingerprint"; then
       unlock_job "$id-selection"
       reply_error 'Could not save selection'
     fi
     if ! queue_job_locked "$id" build; then
-      set_profile_selection "$profile" "$previous_index" "$previous_fingerprint" >/dev/null 2>&1 || true
+      if [ "$REQUESTED_PENDING" = 1 ]; then
+        save_pending_selection "$id" "$REQUESTED_INDEX" "$REQUESTED_FINGERPRINT" || true
+      else
+        rm -f "$(profile_pending_selection "$id")"
+      fi
       unlock_job "$id-selection"
       reply_error 'Could not queue configuration change'
     fi
@@ -766,58 +788,7 @@ EOF
       --arg default_url "$probe_default_url" \
       --arg default_method "$XRAY_PROBE_HTTP_METHOD" \
       --argjson default_timeout "$XRAY_PROBE_TIMEOUT_SECONDS" "$(cat /scripts/probe-targets.jq)"'
-      def ascii_space:
-        . == 9 or . == 10 or . == 11 or . == 12 or . == 13 or . == 32;
-      def ascii_digit:
-        . >= 48 and . <= 57;
-      def numeric_text:
-        type == "string" and length > 0 and (explode | all(.[]; ascii_digit));
-      def decimal_text:
-        type == "string" and
-        (split(".") as $parts |
-         (($parts | length) == 1 and ($parts[0] | numeric_text)) or
-         (($parts | length) == 2 and all($parts[]; numeric_text)));
-      def trim_left_space:
-        if length > 0 and (.[0] | ascii_space) then .[1:] | trim_left_space else . end;
-      def trim_space:
-        explode | trim_left_space | reverse | trim_left_space | reverse | implode;
-      def wait_duration:
-        (if endswith("ms") then {amount:.[0:-2],unit:"ms"}
-         elif endswith("s") then {amount:.[0:-1],unit:"s"}
-         elif endswith("m") then {amount:.[0:-1],unit:"m"}
-         else null end) as $duration |
-        if $duration != null and ($duration.amount | decimal_text) then $duration else null end;
-      def http_method_char:
-        . as $code |
-        ($code >= 48 and $code <= 57) or ($code >= 65 and $code <= 90) or
-        ([33,35,36,37,38,39,42,43,45,46,94,95,96,124,126] | index($code)) != null;
-      def http_method:
-        type == "string" and length > 0 and length <= 32 and
-        (explode | all(.[]; http_method_char));
-      def timeout_value($value; $fallback):
-        if ($value | type) == "string" and ($value | length) > 0 then $value else (($fallback | tostring) + "s") end;
-      def wait_seconds($value; $fallback):
-        if ($value | type) == "string" and ($value | length) > 0 then
-          ($value | wait_duration) as $duration |
-          if $duration != null then
-            (($duration.amount | tonumber) * (if $duration.unit == "ms" then 0.001 elif $duration.unit == "m" then 60 else 1 end) | ceil) as $seconds |
-            if $seconds < 1 then 1 elif $seconds > 120 then 120 else $seconds end
-          else 120 end
-        else $fallback end;
-      . as $config |
-      probe_targets as $probe |
-      ($probe.targets[0:64]) as $targets |
-      if $probe.source == "burst" then
-        (($config.burstObservatory.pingConfig.timeout // null) as $timeout |
-         ($config.burstObservatory.pingConfig.httpMethod // $default_method | tostring | trim_space | ascii_upcase) as $method |
-        {source:$probe.source,targets:$targets,url:($config.burstObservatory.pingConfig.destination // $default_url),
-         timeout:timeout_value($timeout; $default_timeout),wait_timeout:wait_seconds($timeout; $default_timeout),
-         method:(if ($method | http_method) then $method else $default_method end)})
-      elif $probe.source == "observatory" then
-        {source:$probe.source,targets:$targets,url:($config.observatory.probeURL // $default_url),timeout:"5s",wait_timeout:5,method:"GET"}
-      else
-        {source:$probe.source,targets:$targets,url:$default_url,timeout:(($default_timeout | tostring) + "s"),wait_timeout:$default_timeout,method:$default_method}
-      end
+      probe_request($default_url; $default_method; $default_timeout) | .targets |= .[0:64]
     ' "$probe_raw" > "$probe_plan"; then
       reply_error 'Could not prepare health check'
     fi
@@ -829,11 +800,6 @@ EOF
     probe_timeout=$(jq -r '.timeout' "$probe_plan")
     probe_wait_timeout=$(jq -r '.wait_timeout' "$probe_plan")
     probe_method=$(jq -r '.method' "$probe_plan")
-    probe_url_valid=1
-    case "$probe_url" in http://*|https://*) ;; *) probe_url_valid=0 ;; esac
-    case "$probe_url" in *[[:space:]]*) probe_url_valid=0 ;; esac
-    [ "${#probe_url}" -le 2048 ] || probe_url_valid=0
-    [ "$probe_url_valid" = 1 ] || probe_url=$probe_default_url
     valid_number "$probe_wait_timeout" && [ "$probe_wait_timeout" -ge 1 ] && [ "$probe_wait_timeout" -le 120 ] || probe_wait_timeout=$XRAY_PROBE_TIMEOUT_SECONDS
     probe_metrics_port=$(probe_port) || reply_error 'No local port is available for health check'
     probe_prefix=remnasub-probe-$probe_nonce-
@@ -962,7 +928,9 @@ EOF
     probe_ready=0
     if lock_job "$id-selection"; then
       configs=$(profile_configs "$id" 2>/dev/null || true)
+      # Отпечатки должны быть от той же версии подписки: по ним выбирают замену.
       if [ -s "$probe_source" ] && [ -s "$configs" ] &&
+         [ "$(cat "${configs%/configs.json}/source.sha256" 2>/dev/null || true)" = "$(source_sha256 "$probe_source")" ] &&
          jq -e 'type == "array" and length > 0' "$probe_source" >/dev/null 2>&1 &&
          cp "$probe_source" "$probe_raw" && cp "$configs" "$probe_configs_meta"; then
         probe_ready=1
@@ -978,9 +946,6 @@ EOF
       *) probe_default_url=https://www.gstatic.com/generate_204 ;;
     esac
     [ "${#probe_default_url}" -le 2048 ] || probe_default_url=https://www.gstatic.com/generate_204
-    probe_method=$XRAY_PROBE_HTTP_METHOD
-    probe_wait_timeout=$XRAY_PROBE_TIMEOUT_SECONDS
-    valid_number "$probe_wait_timeout" && [ "$probe_wait_timeout" -ge 1 ] && [ "$probe_wait_timeout" -le 120 ] || probe_wait_timeout=5
     probe_metrics_port=$(probe_port) || reply_error 'No local port is available for health check'
     probe_prefix=remnasub-all-$probe_nonce-
     probe_config=$PROBE_TEMP_DIR/config.json
@@ -989,10 +954,10 @@ EOF
       --arg prefix "$probe_prefix" \
       --arg metrics_tag "${probe_prefix}metrics" \
       --arg metrics_listen "127.0.0.1:$probe_metrics_port" \
-      --arg url "$probe_default_url" \
-      --arg method "$probe_method" \
-      --argjson only "${probe_only:-null}" \
-      --arg timeout "${probe_wait_timeout}s" "$(cat /scripts/probe-targets.jq)"'
+      --arg default_url "$probe_default_url" \
+      --arg default_method "$XRAY_PROBE_HTTP_METHOD" \
+      --argjson default_timeout "$XRAY_PROBE_TIMEOUT_SECONDS" \
+      --argjson only "${probe_only:-null}" "$(cat /scripts/probe-targets.jq)"'
       # Теги переписываются на c<конфигурация>-<позиция>, иначе одинаковые теги
       # из разных элементов столкнутся. Ссылки цепочек переносятся по той же карте.
       def retag($i; $outs):
@@ -1011,14 +976,22 @@ EOF
        | select($only == null or $i == $only)
        | select(.value | type == "object")
        | (retag($i; (.value.outbounds // []))) as $outs
-       | {index: $i, outbounds: $outs, targets: (.value | probe_targets | .positions | map($outs[.]))}
+       | (.value | probe_request($default_url; $default_method; $default_timeout)) as $probe
+       | {index: $i, outbounds: $outs, source: $probe.source, targets: ($probe.positions | map($outs[.])),
+          request: ($probe | {url, method, timeout, wait_timeout})}
        | select(.targets | length > 0)] as $configs |
+      # Наборов параметров обычно один-два. Каждый проверяется своим запуском
+      # ядра, поэтому сверх восьми берутся настройки контейнера.
+      ([$configs[].request] | unique | .[0:8]) as $requests |
+      {url: $default_url, method: $default_method, timeout: "\($default_timeout)s", wait_timeout: $default_timeout} as $fallback |
       # Не больше 128 запросов разом: чем больше конфигураций, тем меньше
       # серверов балансировщика проверяется у каждой.
       ([1, (128 / ([1, ($configs | length)] | max) | floor)] | max) as $limit |
-      [$configs[] | .index as $i | .targets[0:$limit] | to_entries[]
-       | {index: $i, tag: "\($prefix)\($i)-\(.key)", source: .value}] as $targets |
-      {plan: ($targets | map({index, tag})),
+      [$configs[] | . as $entry | .index as $i
+       | (if any($requests[]; . == $entry.request) then .request else $fallback end) as $request
+       | .targets[0:$limit] | to_entries[]
+       | {index: $i, tag: "\($prefix)\($i)-\(.key)", source: .value, kind: $entry.source, request: $request}] as $targets |
+      {plan: ($targets | map({index, tag, kind, request})),
        config: {
          log: {loglevel: "error"},
          stats: {},
@@ -1026,8 +999,8 @@ EOF
          outbounds: (($configs | map(.outbounds) | add // []) + ($targets | map(.source + {tag}))),
          metrics: {tag: $metrics_tag, listen: $metrics_listen},
          burstObservatory: {subjectSelector: [$prefix],
-                            pingConfig: {destination: $url, connectivity: "", interval: "1h",
-                                         sampling: 1, timeout: $timeout, httpMethod: $method}}}}
+                            pingConfig: {destination: $default_url, connectivity: "", interval: "1h",
+                                         sampling: 1, timeout: $fallback.timeout, httpMethod: $default_method}}}}
     ' "$probe_raw" > "$PROBE_TEMP_DIR/assembled.json"; then
       reply_error 'Could not assemble health check configuration'
     fi
@@ -1063,35 +1036,59 @@ EOF
         reply_error 'Xray rejected health check configuration'
     done
     probe_rejected_json="[$(printf '%s' "$probe_rejected" | sed 's/^ *//;s/ *$//;s/  */,/g')]"
-    probe_total=$(jq -r --argjson rejected "$probe_rejected_json" 'map(select(.index as $i | $rejected | index($i) == null)) | length' "$probe_plan")
-    xray run -c "$probe_config" > "$PROBE_TEMP_DIR/xray.log" 2>&1 &
-    PROBE_XRAY_PID=$!
     probe_metrics=$PROBE_TEMP_DIR/metrics.json
     probe_metrics_tmp=$PROBE_TEMP_DIR/metrics.tmp
-    probe_metrics_ready=0
-    probe_deadline=$(( $(date +%s) + probe_wait_timeout + 10 ))
-    while [ "$(date +%s)" -le "$probe_deadline" ]; do
-      if wget -q -Y off -T 1 -O "$probe_metrics_tmp" "http://127.0.0.1:$probe_metrics_port/debug/vars" 2>/dev/null &&
-         jq -e 'type == "object"' "$probe_metrics_tmp" >/dev/null 2>&1; then
-        mv "$probe_metrics_tmp" "$probe_metrics"
-        probe_metrics_ready=1
-        probe_seen=$(jq -r --arg prefix "$probe_prefix" '((.observatory // {}) | to_entries | map(select(.key | startswith($prefix))) | length)' "$probe_metrics" 2>/dev/null)
-        valid_number "$probe_seen" || probe_seen=0
-        [ "$probe_seen" -lt "$probe_total" ] || break
-      fi
-      kill -0 "$PROBE_XRAY_PID" 2>/dev/null || break
-      sleep 0.2
+    probe_group_config=$PROBE_TEMP_DIR/group.json
+    probe_observed=$PROBE_TEMP_DIR/observed.json
+    printf '{}\n' > "$probe_observed"
+    probe_checked='[]'
+    probe_groups=$(jq -r 'map(.request) | unique | length' "$probe_plan")
+    probe_group=0
+    while [ "$probe_group" -lt "$probe_groups" ]; do
+      probe_request=$(jq -c --argjson group "$probe_group" 'map(.request) | unique | .[$group]' "$probe_plan")
+      probe_group=$((probe_group + 1))
+      probe_indexes=$(jq -c --argjson request "$probe_request" --argjson rejected "$probe_rejected_json" \
+        '[.[] | select(.request == $request) | .index] | unique | . - $rejected' "$probe_plan")
+      [ "$probe_indexes" != '[]' ] || continue
+      probe_total=$(jq -r --argjson indexes "$probe_indexes" 'map(select(.index as $i | $indexes | index($i) != null)) | length' "$probe_plan")
+      probe_wait_timeout=$(printf '%s' "$probe_request" | jq -r '.wait_timeout')
+      probe_filter "$probe_indexes" true "$probe_config" | jq --argjson request "$probe_request" '
+        .burstObservatory.pingConfig += {destination: $request.url, httpMethod: $request.method, timeout: $request.timeout}
+      ' > "$probe_group_config" || reply_error 'Could not assemble health check configuration'
+      rm -f "$probe_metrics"
+      xray run -c "$probe_group_config" > "$PROBE_TEMP_DIR/xray.log" 2>&1 &
+      PROBE_XRAY_PID=$!
+      probe_deadline=$(( $(date +%s) + probe_wait_timeout + 10 ))
+      while [ "$(date +%s)" -le "$probe_deadline" ]; do
+        if wget -q -Y off -T 1 -O "$probe_metrics_tmp" "http://127.0.0.1:$probe_metrics_port/debug/vars" 2>/dev/null &&
+           jq -e 'type == "object"' "$probe_metrics_tmp" >/dev/null 2>&1; then
+          mv "$probe_metrics_tmp" "$probe_metrics"
+          probe_seen=$(jq -r --arg prefix "$probe_prefix" '((.observatory // {}) | to_entries | map(select(.key | startswith($prefix))) | length)' "$probe_metrics" 2>/dev/null)
+          valid_number "$probe_seen" || probe_seen=0
+          [ "$probe_seen" -lt "$probe_total" ] || break
+        fi
+        kill -0 "$PROBE_XRAY_PID" 2>/dev/null || break
+        sleep 0.2
+      done
+      probe_stop_core
+      [ -s "$probe_metrics" ] || continue
+      jq -s '.[0] + (.[1].observatory // {})' "$probe_observed" "$probe_metrics" > "$probe_observed.tmp" &&
+        mv "$probe_observed.tmp" "$probe_observed" || continue
+      probe_checked=$(jq -cn --argjson checked "$probe_checked" --argjson indexes "$probe_indexes" '$checked + $indexes')
     done
-    [ "$probe_metrics_ready" = 1 ] || reply_error 'Xray health check could not start'
+    [ "$probe_checked" != '[]' ] || reply_error 'Xray health check could not start'
     probe_results=$PROBE_TEMP_DIR/results.json
-    jq -c --slurpfile plan "$probe_plan" --arg method "$probe_method" --argjson rejected "$probe_rejected_json" '
-      (.observatory // {}) as $observed |
+    jq -c --slurpfile plan "$probe_plan" --slurpfile meta "$probe_configs_meta" \
+      --argjson rejected "$probe_rejected_json" --argjson checked "$probe_checked" '
+      . as $observed |
+      ([$meta[0][]? | {key: (.index | tostring), value: .fingerprint}] | from_entries) as $fingerprints |
       [$plan[0] | group_by(.index)[] |
         .[0].index as $index |
         ([.[] | $observed[.tag] | select(.alive? == true) | .delay | select(type == "number" and . >= 0)] | min) as $delay |
-        {index: $index, delay_ms: $delay, method: $method, source: "burst"} +
-        (if ($rejected | index($index)) != null then {error: "Ядро не принимает эту конфигурацию"} else {} end)]
-    ' "$probe_metrics" > "$probe_results" 2>/dev/null || printf '[]\n' > "$probe_results"
+        {index: $index, fingerprint: $fingerprints[$index | tostring], delay_ms: $delay, method: .[0].request.method, source: .[0].kind} +
+        (if ($rejected | index($index)) != null then {error: "Ядро не принимает эту конфигурацию"}
+         elif ($checked | index($index)) == null then {error: "Проверка не запустилась"} else {} end)]
+    ' "$probe_observed" > "$probe_results" 2>/dev/null || printf '[]\n' > "$probe_results"
     probe_store=$STATUS_DIR/$id.probes.json
     probe_store_tmp=$probe_store.tmp.$$
     probe_store_previous=$PROBE_TEMP_DIR/probes-previous.json

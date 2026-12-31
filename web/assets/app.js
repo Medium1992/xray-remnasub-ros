@@ -1209,14 +1209,15 @@ Xray перезапустится, соединения через роутер 
     cardsFingerprint = "";
     renderSubscriptions();
     try {
-      const result = await api("select-config", { profile_id: profile.id, config_index: String(Number(configIndex)) });
+      const result = await api("select-config", { profile_id: profile.id, config_index: String(Number(configIndex)), config_fingerprint: config.fingerprint || "" });
       if (!result.changed) {
         ui.pendingConfig = null;
         cardsFingerprint = "";
         renderSubscriptions();
         return;
       }
-      toast("Конфигурация выбрана, обновление поставлено в очередь");
+      if (ui.pendingConfig) ui.pendingConfig.queuedAt = Date.now();
+      toast("Конфигурация проверяется, переключение после проверки");
       await refresh();
     } catch (error) {
       ui.pendingConfig = null;
@@ -1240,7 +1241,12 @@ Xray перезапустится, соединения через роутер 
     const confirmed = profile && (profile.selected_config_fingerprint
       ? profile.selected_config_fingerprint === pending.fingerprint
       : Number(profile.selected_config_index) === pending.index);
-    if (confirmed || !profile || Date.now() - pending.at > 90000) ui.pendingConfig = null;
+    // Выбор сохраняется только после удачной сборки, поэтому отказ виден по
+    // тому, что задание кончилось, а выбранной осталась прежняя.
+    const rejected = profile && !confirmed && pending.queuedAt && Date.now() - pending.queuedAt > 3000 &&
+      profile.refresh_state === "error";
+    if (rejected) toast("Конфигурация не принята, работает прежняя. Подробности в диагностике подписки", "error");
+    if (confirmed || rejected || !profile || Date.now() - pending.at > 90000) ui.pendingConfig = null;
   }
 
   async function probeConfig(configIndex, quiet = false) {

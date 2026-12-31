@@ -170,7 +170,10 @@ require_post() {
   [ "$length" -le 262144 ] || reply_error 'Request is too large'
   # head -c читает ровно столько байт, сколько обещал Content-Length, одним
   # заходом. dd bs=1 делал на то же самое до 65536 отдельных read().
-  FORM_BODY=$(head -c "$length" 2>/dev/null)
+  FORM_BODY=$(head -c "$length" 2>/dev/null; printf .)
+  FORM_BODY=${FORM_BODY%.}
+  # Оборванный запрос потерял бы последние поля формы, а у копии — подписки.
+  [ "$(printf '%s' "$FORM_BODY" | wc -c)" -eq "$length" ] || reply_error 'The request arrived incomplete; nothing was changed'
 }
 
 profiles_json() {
@@ -476,19 +479,36 @@ action=$(url_decode "$(query_value action)")
 case "${REQUEST_METHOD:-GET}:$action" in
   GET:status|'GET:') status_response; exit 0 ;;
   GET:backup)
+    # Копия собирается целиком до отправки. По строкам «# profiles» и «# end»
+    # при восстановлении виден обрезанный файл; прежние версии контейнера
+    # считают их комментариями и такую копию принимают.
+    state_lock || reply_error 'Could not lock container state'
+    umask 077
+    backup_file=$RUNTIME_DIR/backup.$$.txt
+    backup_total=0
+    for backup_profile in "$PROFILES_DIR"/p-*.conf; do
+      [ -f "$backup_profile" ] || continue
+      backup_id=${backup_profile##*/}
+      ! valid_profile_id "${backup_id%.conf}" || backup_total=$((backup_total + 1))
+    done
+    if ! (
+      printf '%s\n# profiles: %s\n@state\n' "$BACKUP_HEADER" "$backup_total" && cat "$STATE" &&
+        for backup_profile in "$PROFILES_DIR"/p-*.conf; do
+          [ -f "$backup_profile" ] || continue
+          backup_id=${backup_profile##*/}; backup_id=${backup_id%.conf}
+          valid_profile_id "$backup_id" || continue
+          printf '\n@profile %s\n' "$backup_id" && cat "$backup_profile" || exit 1
+        done && printf '\n# end\n'
+    ) > "$backup_file" 2>/dev/null; then
+      rm -f "$backup_file"
+      reply_error 'Could not assemble the backup'
+    fi
+    state_unlock
     printf 'Content-Type: text/plain; charset=utf-8\r\n'
     printf 'Content-Disposition: attachment; filename="xray-remnasub-backup-%s.txt"\r\n' "$(date +%Y%m%d-%H%M)"
     printf 'Cache-Control: no-store\r\n\r\n'
-    printf '%s\n' "$BACKUP_HEADER"
-    printf '@state\n'
-    cat "$STATE" 2>/dev/null || true
-    for backup_profile in "$PROFILES_DIR"/p-*.conf; do
-      [ -f "$backup_profile" ] || continue
-      backup_id=${backup_profile##*/}; backup_id=${backup_id%.conf}
-      valid_profile_id "$backup_id" || continue
-      printf '@profile %s\n' "$backup_id"
-      cat "$backup_profile"
-    done
+    cat "$backup_file"
+    rm -f "$backup_file"
     exit 0
     ;;
   GET:events)
@@ -701,7 +721,7 @@ EOF
     fi
     if [ "$REQUESTED_INDEX" = "$selected" ] && [ "$REQUESTED_FINGERPRINT" = "$selected_fingerprint" ]; then
       unlock_job "$id-selection"
-      json_headers; printf '{"ok":true,"changed":false,"queued":""}\n'
+      json_headers; printf '{"ok":true,"changed":false,"queued":"","index":%s}\n' "$selected"
       exit 0
     fi
     # Выбор руками снимает запрет на упавшую конфигурацию, автоматический нет.
@@ -720,7 +740,7 @@ EOF
       reply_error 'Could not queue configuration change'
     fi
     unlock_job "$id-selection"
-    json_headers; printf '{"ok":true,"changed":true,"queued":"build"}\n'
+    json_headers; printf '{"ok":true,"changed":true,"queued":"build","index":%s}\n' "$selected"
     ;;
   probe-config)
     id=$(form_value profile_id); profile=$(profile_path "$id") || reply_error 'Invalid profile'; [ -f "$profile" ] || reply_error 'Profile not found'
@@ -869,7 +889,7 @@ EOF
     probe_result=$(jq -c --arg prefix "$probe_target_prefix" '
       [((.observatory // {}) | to_entries[]) | select(.key | startswith($prefix)) | .value] as $results |
       [$results[] | select(.alive == true)] as $alive |
-      {alive:($alive | length),delay_ms:([$alive[] | .delay | select(type == "number" and . >= 0)] | min // null)}
+      {alive:($alive | length),delay_ms:([$alive[] | (.delay // 0) | select(type == "number" and . >= 0)] | min // null)}
     ' "$probe_metrics" 2>/dev/null)
     [ -n "$probe_result" ] || probe_result='{"alive":0,"delay_ms":null}'
     probe_alive=$(printf '%s' "$probe_result" | jq -r '.alive')
@@ -948,11 +968,14 @@ EOF
     [ "${#probe_default_url}" -le 2048 ] || probe_default_url=https://www.gstatic.com/generate_204
     probe_metrics_port=$(probe_port) || reply_error 'No local port is available for health check'
     probe_prefix=remnasub-all-$probe_nonce-
+    # Не под общим префиксом: observatory опрашивает и этот тег, он отвечает
+    # сразу и сошёл бы за сервер, которого ещё ждут.
+    probe_metrics_tag=remnasub-metrics-$probe_nonce
     probe_config=$PROBE_TEMP_DIR/config.json
     probe_plan=$PROBE_TEMP_DIR/plan.json
     if ! jq \
       --arg prefix "$probe_prefix" \
-      --arg metrics_tag "${probe_prefix}metrics" \
+      --arg metrics_tag "$probe_metrics_tag" \
       --arg metrics_listen "127.0.0.1:$probe_metrics_port" \
       --arg default_url "$probe_default_url" \
       --arg default_method "$XRAY_PROBE_HTTP_METHOD" \
@@ -980,17 +1003,12 @@ EOF
        | {index: $i, outbounds: $outs, source: $probe.source, targets: ($probe.positions | map($outs[.])),
           request: ($probe | {url, method, timeout, wait_timeout})}
        | select(.targets | length > 0)] as $configs |
-      # Наборов параметров обычно один-два. Каждый проверяется своим запуском
-      # ядра, поэтому сверх восьми берутся настройки контейнера.
-      ([$configs[].request] | unique | .[0:8]) as $requests |
-      {url: $default_url, method: $default_method, timeout: "\($default_timeout)s", wait_timeout: $default_timeout} as $fallback |
       # Не больше 128 запросов разом: чем больше конфигураций, тем меньше
       # серверов балансировщика проверяется у каждой.
       ([1, (128 / ([1, ($configs | length)] | max) | floor)] | max) as $limit |
       [$configs[] | . as $entry | .index as $i
-       | (if any($requests[]; . == $entry.request) then .request else $fallback end) as $request
        | .targets[0:$limit] | to_entries[]
-       | {index: $i, tag: "\($prefix)\($i)-\(.key)", source: .value, kind: $entry.source, request: $request}] as $targets |
+       | {index: $i, tag: "\($prefix)\($i)-\(.key)", source: .value, kind: $entry.source, request: $entry.request}] as $targets |
       {plan: ($targets | map({index, tag, kind, request})),
        config: {
          log: {loglevel: "error"},
@@ -1000,7 +1018,7 @@ EOF
          metrics: {tag: $metrics_tag, listen: $metrics_listen},
          burstObservatory: {subjectSelector: [$prefix],
                             pingConfig: {destination: $default_url, connectivity: "", interval: "1h",
-                                         sampling: 1, timeout: $fallback.timeout, httpMethod: $default_method}}}}
+                                         sampling: 1, timeout: "\($default_timeout)s", httpMethod: $default_method}}}}
     ' "$probe_raw" > "$PROBE_TEMP_DIR/assembled.json"; then
       reply_error 'Could not assemble health check configuration'
     fi
@@ -1042,14 +1060,38 @@ EOF
     probe_observed=$PROBE_TEMP_DIR/observed.json
     printf '{}\n' > "$probe_observed"
     probe_checked='[]'
-    probe_groups=$(jq -r 'map(.request) | unique | length' "$probe_plan")
+    probe_skipped='[]'
+    probe_store=$STATUS_DIR/$id.probes.json
+    probe_store_tmp=$probe_store.tmp.$$
+    probe_store_previous=$PROBE_TEMP_DIR/probes-previous.json
+    if [ -s "$probe_store" ] && jq -e 'type == "object"' "$probe_store" >/dev/null 2>&1; then
+      cp "$probe_store" "$probe_store_previous" 2>/dev/null || printf '{}\n' > "$probe_store_previous"
+    else
+      printf '{}\n' > "$probe_store_previous"
+    fi
+    # Конфигурации с одинаковыми параметрами проверяются одним запуском ядра,
+    # разные — по очереди. Первой идёт выбранная, дальше те, кого не проверяли
+    # дольше всех: если время выйдет, следующая проверка начнёт с остальных.
+    probe_requests=$PROBE_TEMP_DIR/requests.json
+    jq -c --slurpfile meta "$probe_configs_meta" --slurpfile stored "$probe_store_previous" \
+      --arg active "$(state_get "$profile" SELECTED_FINGERPRINT)" '
+      ([$meta[0][]? | {key: (.index | tostring), value: .fingerprint}] | from_entries) as $fingerprints |
+      group_by(.request) | map({request: .[0].request, order: ([.[] | ($fingerprints[.index | tostring] // "") |
+        if . != "" and . == $active then -1 else ($stored[0][.].at? // 0) end] | min)}) |
+      sort_by(.order) | map(.request)' "$probe_plan" > "$probe_requests" || reply_error 'Could not assemble health check configuration'
+    probe_groups=$(jq -r 'length' "$probe_requests")
     probe_group=0
+    probe_stop_at=$(($(date +%s) + 120))
     while [ "$probe_group" -lt "$probe_groups" ]; do
-      probe_request=$(jq -c --argjson group "$probe_group" 'map(.request) | unique | .[$group]' "$probe_plan")
+      probe_request=$(jq -c --argjson group "$probe_group" '.[$group]' "$probe_requests")
       probe_group=$((probe_group + 1))
       probe_indexes=$(jq -c --argjson request "$probe_request" --argjson rejected "$probe_rejected_json" \
         '[.[] | select(.request == $request) | .index] | unique | . - $rejected' "$probe_plan")
       [ "$probe_indexes" != '[]' ] || continue
+      if [ "$(date +%s)" -ge "$probe_stop_at" ]; then
+        probe_skipped=$(jq -cn --argjson skipped "$probe_skipped" --argjson indexes "$probe_indexes" '$skipped + $indexes')
+        continue
+      fi
       probe_total=$(jq -r --argjson indexes "$probe_indexes" 'map(select(.index as $i | $indexes | index($i) != null)) | length' "$probe_plan")
       probe_wait_timeout=$(printf '%s' "$probe_request" | jq -r '.wait_timeout')
       probe_filter "$probe_indexes" true "$probe_config" | jq --argjson request "$probe_request" '
@@ -1079,29 +1121,23 @@ EOF
     [ "$probe_checked" != '[]' ] || reply_error 'Xray health check could not start'
     probe_results=$PROBE_TEMP_DIR/results.json
     jq -c --slurpfile plan "$probe_plan" --slurpfile meta "$probe_configs_meta" \
-      --argjson rejected "$probe_rejected_json" --argjson checked "$probe_checked" '
+      --argjson rejected "$probe_rejected_json" --argjson checked "$probe_checked" \
+      --argjson skipped "$probe_skipped" '
       . as $observed |
       ([$meta[0][]? | {key: (.index | tostring), value: .fingerprint}] | from_entries) as $fingerprints |
       [$plan[0] | group_by(.index)[] |
         .[0].index as $index |
-        ([.[] | $observed[.tag] | select(.alive? == true) | .delay | select(type == "number" and . >= 0)] | min) as $delay |
+        ([.[] | $observed[.tag] | select(.alive? == true) | (.delay // 0) | select(type == "number" and . >= 0)] | min) as $delay |
         {index: $index, fingerprint: $fingerprints[$index | tostring], delay_ms: $delay, method: .[0].request.method, source: .[0].kind} +
         (if ($rejected | index($index)) != null then {error: "Ядро не принимает эту конфигурацию"}
+         elif ($skipped | index($index)) != null then {skipped: true, error: "До этой конфигурации очередь не дошла, проверьте ещё раз"}
          elif ($checked | index($index)) == null then {error: "Проверка не запустилась"} else {} end)]
     ' "$probe_observed" > "$probe_results" 2>/dev/null || printf '[]\n' > "$probe_results"
-    probe_store=$STATUS_DIR/$id.probes.json
-    probe_store_tmp=$probe_store.tmp.$$
-    probe_store_previous=$PROBE_TEMP_DIR/probes-previous.json
-    if [ -s "$probe_store" ] && jq -e 'type == "object"' "$probe_store" >/dev/null 2>&1; then
-      cp "$probe_store" "$probe_store_previous" 2>/dev/null || printf '{}\n' > "$probe_store_previous"
-    else
-      printf '{}\n' > "$probe_store_previous"
-    fi
     if jq -n --slurpfile previous "$probe_store_previous" --slurpfile results "$probe_results" \
         --slurpfile meta "$probe_configs_meta" --argjson at "$(date +%s)" '
         ([$meta[0][]? | {key: (.index | tostring), value: .fingerprint}] | from_entries) as $fingerprints |
         (($previous[0] // {}) | if type == "object" then . else {} end) as $stored |
-        reduce ($results[0][]?) as $result ($stored;
+        reduce ($results[0][]? | select(.skipped != true)) as $result ($stored;
           ($fingerprints[$result.index | tostring]) as $fingerprint |
           if $fingerprint == null then . else
             . + {($fingerprint): ({delay_ms: $result.delay_ms, method: $result.method, source: $result.source, at: $at}
@@ -1230,12 +1266,22 @@ EOF
     json_headers; jq -n --arg hash "$password_digest" --arg algorithm "$password_algorithm" '{ok:true,hash:$hash,algorithm:$algorithm}'
     ;;
   restore)
-    restore_text=$(form_value backup)
-    [ -n "$restore_text" ] || reply_error 'The backup file is empty'
     stage=$RUNTIME_DIR/restore.$$
     rm -rf "$stage"; mkdir -p "$stage" || reply_error 'Could not prepare the restore directory'
-    restore_fail() { rm -rf "$stage"; reply_error "$1"; }
-    printf '%s' "$restore_text" | tr -d '\r' > "$stage/body.txt" || restore_fail 'Could not read the backup'
+    restore_staged=0
+    restore_locks=
+    restore_unlock() {
+      for restore_lock in $restore_locks; do unlock_job "$restore_lock-selection"; done
+      restore_locks=
+    }
+    restore_fail() {
+      rm -rf "$stage"
+      if [ "$restore_staged" = 1 ]; then rm -rf "$RESTORE_PROFILES"; rm -f "$RESTORE_STATE"; fi
+      restore_unlock
+      reply_error "$1"
+    }
+    form_value backup | tr -d '\r' > "$stage/body.txt" || restore_fail 'Could not read the backup'
+    [ -s "$stage/body.txt" ] || restore_fail 'The backup file is empty'
     read -r restore_first < "$stage/body.txt" || true
     [ "$restore_first" = "$BACKUP_HEADER" ] || restore_fail 'This is not an xray-remnasub-ros backup file'
     # Разбор встроенными средствами: в файлах только base64 и простые токены,
@@ -1243,8 +1289,12 @@ EOF
     restore_target=
     restore_profiles=0
     restore_state_seen=0
+    restore_declared=
+    restore_end=0
     while IFS= read -r line || [ -n "$line" ]; do
       case "$line" in
+        '# profiles: '*) restore_declared=${line#'# profiles: '} ;;
+        '# end') restore_end=1 ;;
         ''|'#'*) continue ;;
         '@state')
           [ "$restore_state_seen" = 0 ] || restore_fail 'The backup has two state sections'
@@ -1266,13 +1316,25 @@ EOF
           restore_value=${line#*=}
           case "$restore_key" in ''|*[!A-Z0-9_]*) restore_fail 'The backup file is damaged' ;; esac
           case "$restore_value" in *[!A-Za-z0-9+/=_.#:-]*) restore_fail 'The backup file is damaged' ;; esac
-          printf '%s=%s\n' "$restore_key" "$restore_value" >> "$restore_target"
+          # Длина base64 кратна четырём, иначе значение обрезано.
+          case "$restore_key" in *_B64) [ $((${#restore_value} % 4)) -eq 0 ] || restore_fail 'The backup file is damaged' ;; esac
+          printf '%s=%s\n' "$restore_key" "$restore_value" >> "$restore_target" || restore_fail 'Could not read the backup'
           ;;
         *) restore_fail 'The backup file is damaged' ;;
       esac
     done < "$stage/body.txt"
     [ "$restore_state_seen" = 1 ] || restore_fail 'The backup has no container settings'
     [ "$restore_profiles" -gt 0 ] || restore_fail 'The backup has no subscriptions'
+    # В копиях прежних версий числа подписок нет, но последняя строка всегда
+    # заканчивается переводом строки.
+    if [ -n "$restore_declared" ]; then
+      [ "$restore_declared" = "$restore_profiles" ] && [ "$restore_end" = 1 ] || restore_fail 'The backup file is cut; nothing was changed'
+    else
+      [ -z "$(tail -c 1 "$stage/body.txt")" ] || restore_fail 'The backup file is cut; nothing was changed'
+    fi
+    for restore_profile in "$stage"/p-*.conf; do
+      [ -s "$restore_profile" ] || restore_fail 'The backup file is cut; nothing was changed'
+    done
     restore_active=$(awk -F= '$1 == "ACTIVE_PROFILE_ID" {print $2; exit}' "$stage/state.conf" 2>/dev/null || true)
     if ! valid_profile_id "$restore_active" || [ ! -f "$stage/$restore_active.conf" ]; then
       restore_active=
@@ -1282,29 +1344,63 @@ EOF
       done
     fi
     state_lock || restore_fail 'Could not lock container state'
+    finish_interrupted_restore || restore_fail 'The previous restore could not be finished; check the storage'
     load_settings
     # Запущено ли ядро, решает текущий контейнер, а не копия: восстановление не
     # должно ни ронять работающий шлюз, ни поднимать остановленный.
     restore_run=$RUN_ENABLED
+    # x-hwid берётся из копии, а если она снята до его появления, остаётся
+    # нынешний: иначе провайдер увидел бы другое устройство.
+    restore_hwid=$(state_get "$stage/state.conf" DEFAULT_HWID)
+    # Пока новый набор не лежит целиком на накопителе, нынешний не трогается.
+    restore_staged=1
+    mkdir "$RESTORE_PROFILES" || restore_fail 'Could not write the restored profiles; nothing was changed'
+    for restore_profile in "$stage"/p-*.conf; do
+      restore_target=$RESTORE_PROFILES/${restore_profile##*/}
+      cp "$restore_profile" "$restore_target" && cmp -s "$restore_profile" "$restore_target" ||
+        restore_fail 'Could not write the restored profiles; nothing was changed'
+      chmod 600 "$restore_target" 2>/dev/null || true
+    done
+    { awk -F= '$1 != "ACTIVE_PROFILE_ID" && $1 != "RUN_ENABLED" && $1 != "DEFAULT_HWID"' "$stage/state.conf" &&
+        printf 'DEFAULT_HWID=%s\nACTIVE_PROFILE_ID=%s\nRUN_ENABLED=%s\n' \
+          "${restore_hwid:-$DEFAULT_HWID}" "$restore_active" "$restore_run"
+    } > "$stage/state.next" && cp "$stage/state.next" "$RESTORE_STATE" && cmp -s "$stage/state.next" "$RESTORE_STATE" ||
+      restore_fail 'Could not write the restored settings; nothing was changed'
+    chmod 600 "$RESTORE_STATE" 2>/dev/null || true
+    sync
+    # Установка собранной конфигурации идёт под этой же блокировкой и сверяет
+    # profiles.rev, поэтому старый ответ не попадёт в новый набор.
     for old_profile in "$PROFILES_DIR"/p-*.conf; do
       [ -f "$old_profile" ] || continue
       old_id=${old_profile##*/}; old_id=${old_id%.conf}
       valid_profile_id "$old_id" || continue
-      clear_profile_runtime "$old_id" || true
-      rm -f "$old_profile" "$(profile_source "$old_id")" "$(profile_meta "$old_id")"         "$STATUS_DIR/$old_id.conf" "$STATUS_DIR/$old_id.version" "$STATUS_DIR/$old_id.probes.json"         "$ERRORS_DIR/$old_id.txt" "$JOBS_DIR/$old_id.job" "$RUNTIME_DIR/$old_id.validation.log"         "$(profile_active_pointer "$old_id")" "$(profile_previous_pointer "$old_id")"
+      restore_attempt=0
+      until lock_job "$old_id-selection"; do
+        restore_attempt=$((restore_attempt + 1))
+        [ "$restore_attempt" -lt 10 ] || restore_fail 'A subscription is being installed; nothing was changed, try again'
+      done
+      restore_locks="$restore_locks $old_id"
     done
-    for restore_profile in "$stage"/p-*.conf; do
-      [ -f "$restore_profile" ] || continue
-      mv "$restore_profile" "$PROFILES_DIR/${restore_profile##*/}" || restore_fail 'Could not write the restored profiles'
-      chmod 600 "$PROFILES_DIR/${restore_profile##*/}" 2>/dev/null || true
-    done
-    if ! { awk -F= '$1 != "ACTIVE_PROFILE_ID" && $1 != "RUN_ENABLED"' "$stage/state.conf"
-           printf 'ACTIVE_PROFILE_ID=%s\n' "$restore_active"
-           printf 'RUN_ENABLED=%s\n' "$restore_run"
-         } > "$stage/state.next"; then
-      restore_fail 'Could not assemble the restored settings'
+    printf '%s.%s\n' "$(date +%s)" "$$" > "$RUNTIME_DIR/profiles.rev" || restore_fail 'Could not start the restore; nothing was changed'
+    mv "$PROFILES_DIR" "$RESTORE_PREVIOUS" || restore_fail 'Could not replace the subscriptions; nothing was changed'
+    if ! mv "$RESTORE_PROFILES" "$PROFILES_DIR"; then
+      mv "$RESTORE_PREVIOUS" "$PROFILES_DIR"
+      restore_fail 'Could not replace the subscriptions; the previous ones are back'
     fi
-    atomic_replace "$stage/state.next" "$STATE" || restore_fail 'Could not write the restored settings'
+    if ! mv "$RESTORE_STATE" "$STATE"; then
+      mv "$PROFILES_DIR" "$RESTORE_PROFILES" && mv "$RESTORE_PREVIOUS" "$PROFILES_DIR"
+      restore_fail 'Could not write the restored settings; the previous subscriptions are back'
+    fi
+    restore_staged=0
+    for old_id in $restore_locks; do
+      clear_profile_runtime "$old_id" || true
+      rm -f "$STATUS_DIR/$old_id.conf" "$STATUS_DIR/$old_id.version" "$STATUS_DIR/$old_id.probes.json" \
+        "$STATUS_DIR/$old_id.denied" "$ERRORS_DIR/$old_id.txt" "$JOBS_DIR/$old_id.job" \
+        "$RUNTIME_DIR/$old_id.validation.log" "$(profile_active_pointer "$old_id")" "$(profile_previous_pointer "$old_id")"
+    done
+    sync
+    rm -rf "$RESTORE_PREVIOUS"
+    restore_unlock
     state_unlock
     for restored_profile in "$PROFILES_DIR"/p-*.conf; do
       [ -f "$restored_profile" ] || continue

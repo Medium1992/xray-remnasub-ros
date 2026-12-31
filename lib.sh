@@ -16,7 +16,9 @@ CORE_STATUS=$RUNTIME_DIR/core.status
 NETWORK_INFO_FILE=$RUNTIME_DIR/network.info
 NETWORK_SYSCTL_ORIGINAL_FILE=$RUNTIME_DIR/sysctl.original
 
-mkdir -p "$PROFILES_DIR" "$JOBS_DIR" "$STATUS_DIR" "$ERRORS_DIR" "$CHECKS_DIR"
+# Каталог профилей создаёт entrypoint.sh. Здесь его создавать нельзя: опрос
+# панели посреди восстановления занял бы имя, которое ждёт новый набор.
+mkdir -p "$JOBS_DIR" "$STATUS_DIR" "$ERRORS_DIR" "$CHECKS_DIR"
 
 # Воркеры entrypoint — подшеллы PID 1, и $$ у них остаётся равным 1. Блокировка,
 # подписанная таким номером, выглядела занятой живым процессом всегда, и после
@@ -260,6 +262,31 @@ request_signature() {
   } | sha256sum | cut -c1-16
 }
 
+# Меняется при восстановлении из копии: задание, начатое до него, не должно
+# ставить старую подписку под тем же идентификатором.
+profiles_revision() { cat "$RUNTIME_DIR/profiles.rev" 2>/dev/null || true; }
+
+# Восстановление меняет каталог профилей целиком: нынешний становится
+# profiles.old, на его место встаёт готовый profiles.new, затем state.conf.
+# Оборванная замена до появления нового каталога отменяется, после —
+# доводится до конца.
+RESTORE_PROFILES=$PROFILES_DIR.new
+RESTORE_PREVIOUS=$PROFILES_DIR.old
+RESTORE_STATE=$STATE.restore
+finish_interrupted_restore() {
+  RESTORE_FINISHED=
+  if [ -d "$RESTORE_PREVIOUS" ]; then
+    if [ -d "$PROFILES_DIR" ]; then
+      [ ! -f "$RESTORE_STATE" ] || mv "$RESTORE_STATE" "$STATE" || return 1
+      RESTORE_FINISHED='completed'
+    else
+      mv "$RESTORE_PREVIOUS" "$PROFILES_DIR" || return 1
+      RESTORE_FINISHED='undone, the previous subscriptions are back'
+    fi
+  fi
+  rm -rf "$RESTORE_PREVIOUS" "$RESTORE_PROFILES" && rm -f "$RESTORE_STATE"
+}
+
 discard_build_candidate() {
   case "${BUILD_CANDIDATE_DIR:-}" in
     "$RUNTIME_DIR"/p-*.candidate.*) [ ! -e "$BUILD_CANDIDATE_DIR" ] || rm -rf "$BUILD_CANDIDATE_DIR" ;;
@@ -482,6 +509,11 @@ install_build_candidates_locked() {
   install_id=$1
   install_profile=$(profile_path "$install_id") || { BUILD_ERROR='Profile disappeared during installation'; return 1; }
   [ -f "$install_profile" ] || { BUILD_ERROR='Profile disappeared during installation'; return 1; }
+  if [ "$(profiles_revision)" != "${BUILD_PROFILES_REV:-}" ]; then
+    BUILD_SUPERSEDED=1
+    discard_build_candidate
+    return 2
+  fi
   install_pointer=$(profile_active_pointer "$install_id") || { BUILD_ERROR='Profile runtime path is invalid'; return 1; }
   install_versions=$(profile_versions_dir "$install_id") || { BUILD_ERROR='Profile runtime path is invalid'; return 1; }
   install_version_file=$STATUS_DIR/$install_id.version

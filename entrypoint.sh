@@ -38,6 +38,11 @@ EOF
 }
 
 initialize_storage() {
+  if ! finish_interrupted_restore; then
+    event_log ERROR system 'an interrupted backup restore could not be finished: check the storage'
+    exit 1
+  fi
+  [ -z "$RESTORE_FINISHED" ] || event_log INFO system "interrupted backup restore $RESTORE_FINISHED"
   mkdir -p "$APP_DIR" "$PROFILES_DIR"
   first=
   for file in "$PROFILES_DIR"/p-*.conf; do
@@ -463,6 +468,7 @@ process_jobs() {
         continue
       fi
       action=$(state_get "$work" ACTION)
+      BUILD_PROFILES_REV=$(profiles_revision)
       FETCH_HTTP_STATUS=
       FETCH_HTTP_LINE=
       FETCH_BYTES=0
@@ -494,7 +500,10 @@ process_jobs() {
           install_retry=build
           if [ "$action" = fetch ]; then
             if lock_job "$id-selection"; then
-              if [ ! -f "$(profile_path "$id" 2>/dev/null)" ]; then
+              if [ "$(profiles_revision)" != "$BUILD_PROFILES_REV" ]; then
+                install_superseded=1
+                install_retry=fetch
+              elif [ ! -f "$(profile_path "$id" 2>/dev/null)" ]; then
                 BUILD_ERROR='Profile disappeared during installation'
                 install_ok=0
               elif [ "$(request_signature "$(profile_path "$id")")" != "$FETCH_SIGNATURE" ]; then
@@ -568,7 +577,7 @@ process_jobs() {
             discard_build_candidate
             rm -f "${FETCH_CANDIDATE:-}" "${FETCH_META_CANDIDATE:-}"
             event_log INFO "$id" 'obsolete configuration build discarded'
-            [ -f "$JOBS_DIR/$id.job" ] || queue_job "$id" "$install_retry" || true
+            [ -f "$JOBS_DIR/$id.job" ] || [ ! -f "$(profile_path "$id")" ] || queue_job "$id" "$install_retry" || true
             continue
           elif [ "$install_ok" = 1 ]; then
             job_http=$(state_get "$(profile_meta "$id")" HTTP_STATUS)
@@ -1478,6 +1487,7 @@ failover_worker() {
   adopt_self_pid
   failover_failures=0
   failover_profile=
+  failover_series=
   failover_broken=0
   failover_rejected=
   failover_rejected_key=
@@ -1488,7 +1498,6 @@ failover_worker() {
       failover_failures=0
       continue
     fi
-    [ "$failover_profile" = "$ACTIVE_PROFILE_ID" ] || failover_failures=0
     failover_profile=$ACTIVE_PROFILE_ID
     failover_pid=$(cat "$RUNTIME_DIR/xray.pid" 2>/dev/null || true)
     valid_number "$failover_pid" && kill -0 "$failover_pid" 2>/dev/null || continue
@@ -1501,13 +1510,19 @@ failover_worker() {
     failover_index=$(state_get "$(profile_path "$failover_profile")" SELECTED_INDEX 0)
     valid_number "$failover_index" || failover_index=0
     failover_active=$(state_get "$(profile_path "$failover_profile")" SELECTED_FINGERPRINT)
+    # Серия неудач относится к одной конфигурации одной подписки.
+    [ "$failover_series" = "$failover_profile $failover_active" ] || failover_failures=0
+    failover_series="$failover_profile $failover_active"
     # Пока выбранная отвечает, проверяется только она. Остальные нужны, когда
     # подошло время выбирать замену.
     failover_request="profile_id=$failover_profile"
     [ "$failover_failures" -ge 1 ] || failover_request="$failover_request&config_index=$failover_index"
     failover_results=$(api_call probe-all "$failover_request" 2>/dev/null || true)
-    if ! printf '%s' "$failover_results" | jq -e '.ok == true' >/dev/null 2>&1; then
-      failover_error=$(printf '%s' "$failover_results" | jq -r '.error // empty' 2>/dev/null || true)
+    # Замер, который не состоялся, ничего не говорит о сервере.
+    if ! printf '%s' "$failover_results" | jq -e --arg active "$failover_active" '
+         .ok == true and ([.results[]? | select(.fingerprint == $active)] | length == 0 or any(.[]; .error == null))' >/dev/null 2>&1; then
+      failover_error=$(printf '%s' "$failover_results" | jq -r --arg active "$failover_active" '
+        .error // ([.results[]? | select(.fingerprint == $active) | .error | strings] | first) // empty' 2>/dev/null || true)
       [ "$failover_broken" = 1 ] ||
         event_log ERROR "$failover_profile" "automatic failover could not run its health check: ${failover_error:-no answer}"
       failover_broken=1
@@ -1541,6 +1556,13 @@ failover_worker() {
     failover_candidates=$(printf '%s' "$failover_results" | jq -r --arg active "$failover_active" '
       [.results[]? | select(.fingerprint != $active and .fingerprint != null and .delay_ms != null)] |
       sort_by(.delay_ms) | .[] | "\(.index) \(.fingerprint)"' 2>/dev/null || true)
+    failover_skipped=$(printf '%s' "$failover_results" | jq -r '[.results[]? | select(.skipped == true)] | length' 2>/dev/null || true)
+    if [ -z "$failover_candidates" ] && valid_number "$failover_skipped" && [ "$failover_skipped" -gt 0 ]; then
+      # Следующая проверка начнёт с тех, до кого очередь не дошла.
+      failover_failures=1
+      event_log WARN "$failover_profile" "no checked configuration answers, $failover_skipped not checked yet; continuing on the next check"
+      continue
+    fi
     if [ -z "$failover_candidates" ]; then
       event_log ERROR "$failover_profile" 'no other configuration answers either; staying on the current one'
       continue
@@ -1556,9 +1578,14 @@ failover_worker() {
         failover_done=1
         break
       fi
+      # После перестановки в подписке номер строки уже другой.
+      failover_index=$(printf '%s' "$failover_reply" | jq -r '.index // empty' 2>/dev/null || true)
+      ! valid_number "$failover_index" || failover_target=$failover_index
       event_log INFO "$failover_profile" "switching to configuration $((failover_target + 1)) automatically"
       case "$(failover_outcome "$failover_profile" "$failover_active" "$failover_fingerprint" "$failover_since")" in
         switched)
+          failover_index=$(state_get "$(profile_path "$failover_profile")" SELECTED_INDEX)
+          ! valid_number "$failover_index" || failover_target=$failover_index
           event_log INFO "$failover_profile" "switched to configuration $((failover_target + 1)) automatically"
           failover_done=1
           ;;

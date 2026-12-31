@@ -654,7 +654,7 @@
         ? `<span class="config-row-index flag" title="Конфигурация ${Number(config.index) + 1}">${escapeHtml(flag)}</span>`
         : `<span class="config-row-index">${Number(config.index) + 1}</span>`;
       return `<div class="config-row${selected ? " selected" : ""}${switching ? " switching" : ""}"><button class="config-row-select" type="button" data-config-index="${Number(config.index)}" aria-pressed="${selected ? "true" : "false"}"${selected || pending || ui.busy.has("config") ? " disabled" : ""}>${badge}<span class="config-row-copy"><strong>${escapeHtml(configName || `Конфигурация ${Number(config.index) + 1}`)}</strong>${description}</span><span class="config-row-state">${rowState}</span></button><button class="config-probe${probeClass}" type="button" data-probe-index="${Number(config.index)}" title="${escapeHtml(probeTitle)}"${probeRunning || probeAllBusy ? " disabled" : ""}>${icon("activity")}<span>${escapeHtml(probeLabel)}</span></button></div>`;
-    }).join("")}</div><p class="config-probe-note">«Проверить все» поднимает один экземпляр Xray на всю подписку и опрашивает outbound параллельно. Проверка отдельной строки поднимает свой экземпляр рядом с работающим ядром.</p></div>`;
+    }).join("")}</div><p class="config-probe-note">«Проверить все» опрашивает outbound параллельно одним экземпляром Xray. Если в подписке разные адреса или параметры проверки, они проверяются по очереди. Проверка отдельной строки поднимает свой экземпляр рядом с работающим ядром.</p></div>`;
   }
 
   function settingsStateSignature() {
@@ -1288,8 +1288,8 @@ Xray перезапустится, соединения через роутер 
     cardsFingerprint = "";
     renderSubscriptions();
     try {
-      // Один запрос вместо цикла по конфигурациям: контейнер поднимает одно
-      // ядро и опрашивает все outbound разом.
+      // Один запрос вместо цикла по конфигурациям: контейнер опрашивает разом
+      // все outbound с одинаковыми параметрами проверки.
       const result = await api("probe-all", { profile_id: profile.id });
       const byIndex = new Map(snapshot.map((config) => [Number(config.index), config]));
       (result.results || []).forEach((entry) => {
@@ -1307,7 +1307,8 @@ Xray перезапустится, соединения через роутер 
         if (!ui.probes.get(probeKey)?.pending) return;
         setProbeResult(probeKey, config.fingerprint, { error: "В конфигурации нет proxy-outbound для проверки" });
       });
-      toast("HTTP-проверка завершена");
+      const skipped = (result.results || []).filter((entry) => entry.skipped).length;
+      toast(skipped ? `Проверены не все, осталось: ${skipped}. Запустите проверку ещё раз` : "HTTP-проверка завершена");
     } catch (error) {
       snapshot.forEach((config) => {
         const probeKey = probeKeyOf(config);

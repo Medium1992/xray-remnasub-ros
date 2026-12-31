@@ -199,7 +199,7 @@ The output of `xray run` is written to a size-capped file in `/dev/shm` and is a
 
 ### Automatic failover
 
-Off by default. When on, the container checks the active configuration on an interval with an HTTP request, the way the Check all button does. For a configuration with a balancer its servers are checked, and one answer is enough to count it as live. If it fails twice in a row, the others are checked and the fastest live one is selected. The switch counts only once the core runs with it: if the core does not accept it, the previous one stays and the next one is tried. If none answer, the container stays where it is and says so in the event log.
+Off by default. When on, the container checks the active configuration on an interval with an HTTP request, the way the Check all button does. For a configuration with a balancer its servers are checked, and one answer is enough to count it as live. If the same configuration fails twice in a row, the others are checked and the fastest live one is selected. The switch counts only once the core runs with it: if the core does not accept it, the previous one stays and the next one is tried. If none answer, the container stays where it is and says so in the event log.
 
 Each check starts a separate core instance next to the running one, which is why the default interval is 300 seconds rather than tens.
 
@@ -321,6 +321,8 @@ Subscription files contain credentials. Keep `/etc/xray` private, retain Basic A
 The Access tab hands out the container settings and every subscription profile as a single text file, and takes one back. Downloaded JSON is not included: after a restore the subscriptions are fetched again. URLs, request headers and local inbound passwords are in there verbatim, so keep the file where you keep other secrets.
 
 A restore replaces every current profile. Whether the core runs is decided by the container, not by the file: a restore neither drops a working gateway nor starts a stopped one.
+
+A backup is restored whole or not at all. If the request was interrupted, the file is cut or the storage is full, the present subscriptions stay. A replacement interrupted by a power loss is finished or undone when the container starts.
 
 ## 🩻 Diagnostics
 

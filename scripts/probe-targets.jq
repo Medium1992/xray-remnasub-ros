@@ -38,23 +38,33 @@ def ascii_space:
   . == 9 or . == 10 or . == 11 or . == 12 or . == 13 or . == 32;
 def ascii_digit:
   . >= 48 and . <= 57;
-def numeric_text:
-  type == "string" and length > 0 and (explode | all(.[]; ascii_digit));
-def decimal_text:
-  type == "string" and
-  (split(".") as $parts |
-   (($parts | length) == 1 and ($parts[0] | numeric_text)) or
-   (($parts | length) == 2 and all($parts[]; numeric_text)));
 def trim_left_space:
   if length > 0 and (.[0] | ascii_space) then .[1:] | trim_left_space else . end;
 def trim_space:
   explode | trim_left_space | reverse | trim_left_space | reverse | implode;
-def wait_duration:
-  (if endswith("ms") then {amount:.[0:-2],unit:"ms"}
-   elif endswith("s") then {amount:.[0:-1],unit:"s"}
-   elif endswith("m") then {amount:.[0:-1],unit:"m"}
-   else null end) as $duration |
-  if $duration != null and ($duration.amount | decimal_text) then $duration else null end;
+def digits_value:
+  reduce (explode[]) as $digit (0; . * 10 + $digit - 48);
+# Длительность в записи Go, как её читает ядро: 5s, 1m30s, 0s100ms, 100000us.
+# Возвращает секунды или null, если это не длительность.
+def duration_seconds:
+  {ns:0.000000001,us:0.000001,"\u00b5s":0.000001,"\u03bcs":0.000001,ms:0.001,s:1,m:60,h:3600} as $units |
+  def close:
+    (.number | split(".")) as $parts |
+    if $units[.unit] == null or ($parts | length) > 2 or ($parts | join("") | length) == 0 then .valid = false
+    else .total += (($parts[0] | digits_value) +
+                    (($parts[1] // "") | digits_value / (reduce range(0; length) as $position (1; . * 10)))) * $units[.unit] |
+      .number = "" | .unit = "" end;
+  (if startswith("-") then -1 else 1 end) as $sign |
+  (if startswith("-") or startswith("+") then .[1:] else . end) as $text |
+  if $text == "0" then 0
+  elif $text == "" then null
+  else
+    (reduce ($text | explode[]) as $code ({number:"",unit:"",total:0,valid:true};
+      if ($code | ascii_digit) or $code == 46 then
+        (if .unit != "" then close else . end) | .number += ([$code] | implode)
+      else .unit += ([$code] | implode) end) | close) |
+    if .valid then .total * $sign else null end
+  end;
 def http_method_char:
   . as $code |
   ($code >= 48 and $code <= 57) or ($code >= 65 and $code <= 90) or
@@ -62,16 +72,18 @@ def http_method_char:
 def http_method:
   type == "string" and length > 0 and length <= 32 and
   (explode | all(.[]; http_method_char));
-def timeout_value($value; $fallback):
-  if ($value | type) == "string" and ($value | length) > 0 then $value else (($fallback | tostring) + "s") end;
-def wait_seconds($value; $fallback):
+# Таймаут ядру передаётся как в подписке. Меняется только заведомо больший двух
+# минут: столько никто не ждёт, а об отказе ядро должно успеть сообщить. Сколько
+# ждать самому контейнеру, считается отдельно.
+def timeout_request($value; $fallback):
   if ($value | type) == "string" and ($value | length) > 0 then
-    ($value | wait_duration) as $duration |
-    if $duration != null then
-      (($duration.amount | tonumber) * (if $duration.unit == "ms" then 0.001 elif $duration.unit == "m" then 60 else 1 end) | ceil) as $seconds |
-      if $seconds < 1 then 1 elif $seconds > 120 then 120 else $seconds end
-    else 120 end
-  else $fallback end;
+    ($value | duration_seconds) as $seconds |
+    if $seconds == null then {timeout:$value,wait_timeout:120}
+    elif $seconds > 120 then {timeout:"120s",wait_timeout:120}
+    # Ноль и меньше ядро заменяет своими пятью секундами.
+    elif $seconds <= 0 then {timeout:$value,wait_timeout:5}
+    else {timeout:$value,wait_timeout:($seconds | ceil)} end
+  else {timeout:(($fallback | tostring) + "s"),wait_timeout:$fallback} end;
 def http_url:
   type == "string" and length <= 2048 and (startswith("http://") or startswith("https://")) and
   (explode | all(.[]; ascii_space | not));
@@ -83,15 +95,12 @@ def probe_request($default_url; $default_method; $default_timeout):
   (if $probe.source == "burst" then
     ($config.burstObservatory.pingConfig.timeout // null) as $timeout |
     ($config.burstObservatory.pingConfig.httpMethod // $default_method | tostring | trim_space | ascii_upcase) as $method |
+    timeout_request($timeout; $default_timeout) +
     {url:($config.burstObservatory.pingConfig.destination // $default_url),
-     timeout:timeout_value($timeout; $default_timeout),wait_timeout:wait_seconds($timeout; $default_timeout),
      method:(if ($method | http_method) then $method else $default_method end)}
   elif $probe.source == "observatory" then
     {url:($config.observatory.probeURL // $default_url),timeout:"5s",wait_timeout:5,method:"GET"}
   else
     {url:$default_url,timeout:(($default_timeout | tostring) + "s"),wait_timeout:$default_timeout,method:$default_method}
   end) |
-  .url |= (if http_url then . else $default_url end) |
-  # Дольше двух минут никто не ждёт, а отказ засчитывается только явный:
-  # ядро должно успеть сообщить о нём до конца ожидания.
-  if .wait_timeout >= 120 then .timeout = "120s" else . end;
+  .url |= (if http_url then . else $default_url end);

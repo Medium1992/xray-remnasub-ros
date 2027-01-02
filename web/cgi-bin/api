@@ -69,9 +69,9 @@ state_unlock() {
 # Оставляет в сводной конфигурации проверки только перечисленные записи
 # подписки (keep=true) или всё, кроме них (keep=false).
 probe_filter() {
-  jq --argjson list "$1" --argjson keep "$2" --arg prefix "$probe_prefix" '
+  jq --argjson list "$1" --argjson keep "$2" '
     .outbounds |= map(
-      ((.tag | if startswith($prefix) then .[($prefix | length):] else .[1:] end) | split("-")[0] | tonumber) as $index |
+      (.tag[1:] | split("-")[0] | tonumber) as $index |
       select((($list | index($index)) != null) == $keep))
   ' "$3"
 }
@@ -808,7 +808,7 @@ EOF
       --arg default_url "$probe_default_url" \
       --arg default_method "$XRAY_PROBE_HTTP_METHOD" \
       --argjson default_timeout "$XRAY_PROBE_TIMEOUT_SECONDS" "$(cat /scripts/probe-targets.jq)"'
-      probe_request($default_url; $default_method; $default_timeout) | .targets |= .[0:64]
+      probe_request($default_url; $default_method; $default_timeout)
     ' "$probe_raw" > "$probe_plan"; then
       reply_error 'Could not prepare health check'
     fi
@@ -828,78 +828,90 @@ EOF
       probe_target_prefix=${probe_target_prefix}x
     done
     probe_config=$PROBE_TEMP_DIR/config.json
-    if ! jq \
-      --slurpfile plan "$probe_plan" \
-      --arg target_prefix "$probe_target_prefix" \
-      --arg metrics_tag "${probe_prefix}metrics" \
-      --arg metrics_listen "127.0.0.1:$probe_metrics_port" \
-      --arg url "$probe_url" \
-      --arg method "$probe_method" \
-      --arg timeout "$probe_timeout" \
-      --arg asset_dir "$probe_asset_dir" '
-      . as $config |
-      $plan[0] as $probe |
-      ($probe.targets | to_entries | map(.value + {tag:($target_prefix + (.key | tostring))})) as $clones |
-      $config |
-      del(.api,.metrics,.observatory,.burstObservatory,.geodata,.reverse) |
-      .env = (($config.env // {}) + {"xray.location.asset":$asset_dir}) |
-      .log = {loglevel:"error"} |
-      .stats = {} |
-      .inbounds = [] |
-      .outbounds = (($config.outbounds // []) + $clones) |
-      .metrics = {tag:$metrics_tag,listen:$metrics_listen} |
-      if $probe.source == "observatory" then
-        .observatory = {subjectSelector:[$target_prefix],probeURL:$url,probeInterval:"1h",enableConcurrency:true}
-      else
-        .burstObservatory = {subjectSelector:[$target_prefix],pingConfig:{destination:$url,connectivity:"",interval:"1h",sampling:1,timeout:$timeout,httpMethod:$method}}
-      end
-    ' "$probe_raw" > "$probe_config"; then
-      reply_error 'Could not assemble health check configuration'
-    fi
-    if ! XRAY_LOCATION_ASSET="$probe_asset_dir" xray run -test -c "$probe_config" > "$PROBE_TEMP_DIR/xray.log" 2>&1; then
-      reply_error 'Xray rejected health check configuration'
-    fi
-    XRAY_LOCATION_ASSET="$probe_asset_dir" xray run -c "$probe_config" > "$PROBE_TEMP_DIR/xray.log" 2>&1 &
-    PROBE_XRAY_PID=$!
-    probe_metrics=$PROBE_TEMP_DIR/metrics.json
-    probe_metrics_tmp=$PROBE_TEMP_DIR/metrics.tmp
-    probe_metrics_ready=0
-    probe_seen=0
-    probe_deadline=$(( $(date +%s) + probe_wait_timeout + 5 ))
-    while [ "$(date +%s)" -le "$probe_deadline" ]; do
-      if wget -q -Y off -T 1 -O "$probe_metrics_tmp" "http://127.0.0.1:$probe_metrics_port/debug/vars" 2>/dev/null &&
-         jq -e 'type == "object"' "$probe_metrics_tmp" >/dev/null 2>&1; then
-        mv "$probe_metrics_tmp" "$probe_metrics"
-        probe_metrics_ready=1
-        # Одного живого outbound достаточно. Если живых нет — ждём остальных
-        # или таймаута.
-        probe_seen=$(jq -r --arg prefix "$probe_target_prefix" '((.observatory // {}) | to_entries | map(select(.key | startswith($prefix))) | length)' "$probe_metrics" 2>/dev/null)
-        valid_number "$probe_seen" || probe_seen=0
-        if jq -e --arg prefix "$probe_target_prefix" \
-             'any((.observatory // {}) | to_entries[]; (.key | startswith($prefix)) and .value.alive == true)' \
-             "$probe_metrics" >/dev/null 2>&1; then
-          break
-        fi
-        [ "$probe_seen" -lt "$probe_total" ] || break
+    # Серверы проверяются порциями по 64, пока не ответит хотя бы один.
+    probe_offset=0
+    while :; do
+      probe_part=$((probe_total - probe_offset))
+      [ "$probe_part" -le 64 ] || probe_part=64
+      if ! jq \
+        --slurpfile plan "$probe_plan" \
+        --argjson offset "$probe_offset" \
+        --arg target_prefix "$probe_target_prefix" \
+        --arg metrics_tag "${probe_prefix}metrics" \
+        --arg metrics_listen "127.0.0.1:$probe_metrics_port" \
+        --arg url "$probe_url" \
+        --arg method "$probe_method" \
+        --arg timeout "$probe_timeout" \
+        --arg asset_dir "$probe_asset_dir" '
+        . as $config |
+        $plan[0] as $probe |
+        ($probe.targets[$offset:$offset + 64] | to_entries | map(.value + {tag:($target_prefix + (.key | tostring))})) as $clones |
+        $config |
+        del(.api,.metrics,.observatory,.burstObservatory,.geodata,.reverse) |
+        .env = (($config.env // {}) + {"xray.location.asset":$asset_dir}) |
+        .log = {loglevel:"error"} |
+        .stats = {} |
+        .inbounds = [] |
+        .outbounds = (($config.outbounds // []) + $clones) |
+        .metrics = {tag:$metrics_tag,listen:$metrics_listen} |
+        if $probe.source == "observatory" then
+          .observatory = {subjectSelector:[$target_prefix],probeURL:$url,probeInterval:"1h",enableConcurrency:true}
+        else
+          .burstObservatory = {subjectSelector:[$target_prefix],pingConfig:{destination:$url,connectivity:"",interval:"1h",sampling:1,timeout:$timeout,httpMethod:$method}}
+        end
+      ' "$probe_raw" > "$probe_config"; then
+        reply_error 'Could not assemble health check configuration'
       fi
-      kill -0 "$PROBE_XRAY_PID" 2>/dev/null || break
-      sleep 0.1
+      if ! XRAY_LOCATION_ASSET="$probe_asset_dir" xray run -test -c "$probe_config" > "$PROBE_TEMP_DIR/xray.log" 2>&1; then
+        reply_error 'Xray rejected health check configuration'
+      fi
+      XRAY_LOCATION_ASSET="$probe_asset_dir" xray run -c "$probe_config" > "$PROBE_TEMP_DIR/xray.log" 2>&1 &
+      PROBE_XRAY_PID=$!
+      probe_metrics=$PROBE_TEMP_DIR/metrics.json
+      probe_metrics_tmp=$PROBE_TEMP_DIR/metrics.tmp
+      probe_metrics_ready=0
+      rm -f "$probe_metrics"
+      probe_seen=0
+      probe_deadline=$(( $(date +%s) + probe_wait_timeout + 5 ))
+      while [ "$(date +%s)" -le "$probe_deadline" ]; do
+        if wget -q -Y off -T 1 -O "$probe_metrics_tmp" "http://127.0.0.1:$probe_metrics_port/debug/vars" 2>/dev/null &&
+           jq -e 'type == "object"' "$probe_metrics_tmp" >/dev/null 2>&1; then
+          mv "$probe_metrics_tmp" "$probe_metrics"
+          probe_metrics_ready=1
+          # Одного живого outbound достаточно. Если живых нет — ждём остальных
+          # или таймаута.
+          probe_seen=$(jq -r --arg prefix "$probe_target_prefix" '((.observatory // {}) | to_entries | map(select(.key | startswith($prefix))) | length)' "$probe_metrics" 2>/dev/null)
+          valid_number "$probe_seen" || probe_seen=0
+          if jq -e --arg prefix "$probe_target_prefix" \
+               'any((.observatory // {}) | to_entries[]; (.key | startswith($prefix)) and .value.alive == true)' \
+               "$probe_metrics" >/dev/null 2>&1; then
+            break
+          fi
+          [ "$probe_seen" -lt "$probe_part" ] || break
+        fi
+        kill -0 "$PROBE_XRAY_PID" 2>/dev/null || break
+        sleep 0.1
+      done
+      [ "$probe_metrics_ready" = 1 ] || reply_error 'Xray health check could not start'
+      probe_result=$(jq -c --arg prefix "$probe_target_prefix" --argjson total "$probe_part" '
+        [((.observatory // {}) | to_entries[]) | select(.key | startswith($prefix)) | .value] as $results |
+        [$results[] | select(.alive == true)] as $alive |
+        {alive:($alive | length),delay_ms:([$alive[] | (.delay // 0) | select(type == "number" and . >= 0)] | min // null),
+         finished:(($alive | length) > 0 or ([$results[] | select((.health_ping.fail? // 0) > 0 or (.last_error_reason? // "") != "")] | length) >= $total)}
+      ' "$probe_metrics" 2>/dev/null)
+      [ -n "$probe_result" ] || probe_result='{"alive":0,"delay_ms":null,"finished":false}'
+      probe_alive=$(printf '%s' "$probe_result" | jq -r '.alive')
+      probe_delay=$(printf '%s' "$probe_result" | jq -c '.delay_ms')
+      valid_number "$probe_alive" || probe_alive=0
+      # Нет ответа — это явный отказ каждого сервера, а не оборванная проверка.
+      # observatory пишет его в last_error_reason, burstObservatory — в health_ping.
+      [ "$(printf '%s' "$probe_result" | jq -r '.finished')" = true ] || reply_error 'Проверка не завершилась, повторите её'
+      [ "$probe_alive" -gt 0 ] && probe_reachable=true || probe_reachable=false
+      [ "$probe_alive" = 0 ] || break
+      probe_offset=$((probe_offset + 64))
+      [ "$probe_offset" -lt "$probe_total" ] || break
+      probe_stop_core
     done
-    [ "$probe_metrics_ready" = 1 ] || reply_error 'Xray health check could not start'
-    probe_result=$(jq -c --arg prefix "$probe_target_prefix" --argjson total "$probe_total" '
-      [((.observatory // {}) | to_entries[]) | select(.key | startswith($prefix)) | .value] as $results |
-      [$results[] | select(.alive == true)] as $alive |
-      {alive:($alive | length),delay_ms:([$alive[] | (.delay // 0) | select(type == "number" and . >= 0)] | min // null),
-       finished:(($alive | length) > 0 or ([$results[] | select((.health_ping.fail? // 0) > 0 or (.last_error_reason? // "") != "")] | length) >= $total)}
-    ' "$probe_metrics" 2>/dev/null)
-    [ -n "$probe_result" ] || probe_result='{"alive":0,"delay_ms":null,"finished":false}'
-    probe_alive=$(printf '%s' "$probe_result" | jq -r '.alive')
-    probe_delay=$(printf '%s' "$probe_result" | jq -c '.delay_ms')
-    valid_number "$probe_alive" || probe_alive=0
-    # Нет ответа — это явный отказ каждого сервера, а не оборванная проверка.
-    # observatory пишет его в last_error_reason, burstObservatory — в health_ping.
-    [ "$(printf '%s' "$probe_result" | jq -r '.finished')" = true ] || reply_error 'Проверка не завершилась, повторите её'
-    [ "$probe_alive" -gt 0 ] && probe_reachable=true || probe_reachable=false
     # Результат переживает обновление страницы, но не перезапуск контейнера.
     # Ключ — отпечаток конфигурации, поэтому после смены подписки не подойдёт.
     probe_store=$STATUS_DIR/$id.probes.json
@@ -1007,18 +1019,14 @@ EOF
        | {index: $i, outbounds: $outs, source: $probe.source, targets: ($probe.positions | map($outs[.])),
           request: ($probe | {url, method, timeout, wait_timeout})}
        | select(.targets | length > 0)] as $configs |
-      # Не больше 128 запросов разом: чем больше конфигураций, тем меньше
-      # серверов балансировщика проверяется у каждой.
-      ([1, (128 / ([1, ($configs | length)] | max) | floor)] | max) as $limit |
-      [$configs[] | . as $entry | .index as $i
-       | .targets[0:$limit] | to_entries[]
-       | {index: $i, tag: "\($prefix)\($i)-\(.key)", source: .value, kind: $entry.source, request: $entry.request}] as $targets |
-      {plan: ($targets | map({index, tag, kind, request})),
+      {plan: [$configs[] | . as $entry | .index as $i
+         | .targets | to_entries[]
+         | {index: $i, tag: "\($prefix)\($i)-\(.key)", from: .value.tag, kind: $entry.source, request: $entry.request}],
        config: {
          log: {loglevel: "error"},
          stats: {},
          inbounds: [],
-         outbounds: (($configs | map(.outbounds) | add // []) + ($targets | map(.source + {tag}))),
+         outbounds: ($configs | map(.outbounds) | add // []),
          metrics: {tag: $metrics_tag, listen: $metrics_listen},
          burstObservatory: {subjectSelector: [$prefix],
                             pingConfig: {destination: $default_url, connectivity: "", interval: "1h",
@@ -1038,7 +1046,7 @@ EOF
     probe_rejected=' '
     probe_searched=0
     while ! xray run -test -c "$probe_config" > "$PROBE_TEMP_DIR/xray.log" 2>&1; do
-      probe_bad=$(sed -n "s/.*with tag c\([0-9][0-9]*\)-[0-9].*/\1/p;s/.*with tag $probe_prefix\([0-9][0-9]*\)-[0-9].*/\1/p" "$PROBE_TEMP_DIR/xray.log" | head -n 1)
+      probe_bad=$(sed -n "s/.*with tag c\([0-9][0-9]*\)-[0-9].*/\1/p" "$PROBE_TEMP_DIR/xray.log" | head -n 1)
       if [ -z "$probe_bad" ] && [ "$probe_searched" = 0 ]; then
         probe_searched=1
         for probe_candidate in $(jq -r 'map(.index) | unique | .[]' "$probe_plan"); do
@@ -1054,7 +1062,7 @@ EOF
       done
       probe_filter "[$(printf '%s' "$probe_rejected" | sed 's/^ *//;s/ *$//;s/  */,/g')]" false "$probe_config" > "$probe_config.tmp" &&
         mv "$probe_config.tmp" "$probe_config" || reply_error 'Could not assemble health check configuration'
-      [ "$(jq -r --arg prefix "$probe_prefix" '[.outbounds[] | select(.tag | startswith($prefix))] | length' "$probe_config")" != 0 ] ||
+      [ "$(jq -r '.outbounds | length' "$probe_config")" != 0 ] ||
         reply_error 'Xray rejected health check configuration'
     done
     probe_rejected_json="[$(printf '%s' "$probe_rejected" | sed 's/^ *//;s/ *$//;s/  */,/g')]"
@@ -1073,76 +1081,83 @@ EOF
     else
       printf '{}\n' > "$probe_store_previous"
     fi
-    # Конфигурации с одинаковыми параметрами проверяются одним запуском ядра,
-    # разные — по очереди: сначала выбранная, дальше те, чья очередь была
-    # раньше. Очередь хранится отдельно от результатов: замер, который не
-    # завершился, результата не даёт, но место в очереди занимать не должен.
+    # Один запуск ядра проверяет до 128 серверов с одинаковыми параметрами,
+    # остальные ждут следующего. Сначала идёт выбранная конфигурация, дальше те,
+    # чья очередь была раньше. Очередь хранится отдельно от результатов: замер,
+    # который не завершился, результата не даёт, но место в ней не занимает.
     probe_order=$STATUS_DIR/$id.probe-order.json
     jq -e 'type == "object"' "$probe_order" >/dev/null 2>&1 || printf '{}\n' > "$probe_order"
-    probe_requests=$PROBE_TEMP_DIR/requests.json
+    probe_batches=$PROBE_TEMP_DIR/batches.json
+    # must: серверы выбранной и одной очередной резервной проверяются всегда,
+    # иначе долгая проверка выбранной не дала бы дойти до остальных.
     jq -c --slurpfile meta "$probe_configs_meta" --slurpfile order "$probe_order" \
-      --arg active "$(state_get "$profile" SELECTED_FINGERPRINT)" '
+      --argjson rejected "$probe_rejected_json" --arg active "$(state_get "$profile" SELECTED_FINGERPRINT)" '
       ([$meta[0][]? | {key: (.index | tostring), value: .fingerprint}] | from_entries) as $fingerprints |
-      group_by(.request) | map([.[] | $fingerprints[.index | tostring] // ""] as $group |
-        {request: .[0].request, active: ($active != "" and any($group[]; . == $active)),
-         order: ([$group[] | $order[0][.] // 0] | min)}) |
-      sort_by([(.active | not), .order])' "$probe_plan" > "$probe_requests" || reply_error 'Could not assemble health check configuration'
-    probe_groups=$(jq -r 'length' "$probe_requests")
-    probe_group=0
-    probe_reserve_done=0
+      map(select(.index as $i | $rejected | index($i) == null)) | group_by(.index) |
+      map(($fingerprints[.[0].index | tostring] // "") as $fingerprint |
+        {index: .[0].index, request: .[0].request, targets: map({index, tag, from}),
+         active: ($active != "" and $fingerprint == $active), order: ($order[0][$fingerprint] // 0)}) |
+      sort_by([(.active | not), .order, .index]) | to_entries | map(.value + {rank: .key}) |
+      ([.[] | select(.active | not) | .rank] | first) as $reserve |
+      group_by(.request) | map(
+        sort_by(.rank) as $group |
+        [$group[] | {rank, must: (.active or .rank == $reserve)} as $place | .targets[] | . + $place] as $targets |
+        range(0; $targets | length; 128) as $at | $targets[$at:$at + 128] |
+        {request: $group[0].request, must: any(.[]; .must), rank: .[0].rank, at: $at, targets: map({index, tag, from})}) |
+      sort_by([.rank, .at])' "$probe_plan" > "$probe_batches" || reply_error 'Could not assemble health check configuration'
+    probe_batches_total=$(jq -r 'length' "$probe_batches")
+    probe_batch=0
+    probe_batch_file=$PROBE_TEMP_DIR/batch.json
     probe_stop_at=$(($(date +%s) + 120))
-    while [ "$probe_group" -lt "$probe_groups" ]; do
-      probe_request=$(jq -c --argjson group "$probe_group" '.[$group].request' "$probe_requests")
-      probe_active=$(jq -r --argjson group "$probe_group" '.[$group].active' "$probe_requests")
-      probe_group=$((probe_group + 1))
-      probe_indexes=$(jq -c --argjson request "$probe_request" --argjson rejected "$probe_rejected_json" \
-        '[.[] | select(.request == $request) | .index] | unique | . - $rejected' "$probe_plan")
-      [ "$probe_indexes" != '[]' ] || continue
-      probe_wait_timeout=$(printf '%s' "$probe_request" | jq -r '.wait_timeout')
+    while [ "$probe_batch" -lt "$probe_batches_total" ]; do
+      # Кто уже ответил хотя бы одним сервером, дальше не проверяется.
+      jq -c --argjson batch "$probe_batch" --slurpfile observed "$probe_observed" --slurpfile plan "$probe_plan" '
+        ([$plan[0][] | select($observed[0][.tag].alive? == true) | {key: (.index | tostring), value: true}] | from_entries) as $alive |
+        .[$batch] | .targets |= map(select($alive[.index | tostring] | not))' "$probe_batches" > "$probe_batch_file" ||
+        reply_error 'Could not assemble health check configuration'
+      probe_batch=$((probe_batch + 1))
+      { read -r probe_total; read -r probe_must; read -r probe_wait_timeout; read -r probe_indexes; } <<EOF
+$(jq -r '(.targets | length), .must, .request.wait_timeout, ([.targets[].index] | unique | tojson)' "$probe_batch_file")
+EOF
+      valid_number "$probe_total" && valid_number "$probe_wait_timeout" || reply_error 'Could not assemble health check configuration'
+      [ "$probe_total" -gt 0 ] || continue
       probe_wait=$((probe_wait_timeout + 10))
-      # Выбранная и одна очередная резервная получают полное время всегда, иначе
-      # долгая проверка выбранной не дала бы дойти до остальных. Прочим — только
-      # остаток общего срока.
       probe_cut=0
-      if [ "$probe_active" != true ]; then
-        if [ "$probe_reserve_done" = 1 ]; then
-          probe_left=$((probe_stop_at - $(date +%s)))
-          if [ "$probe_left" -le 0 ]; then
-            probe_skipped=$(jq -cn --argjson skipped "$probe_skipped" --argjson indexes "$probe_indexes" '$skipped + $indexes')
-            continue
-          fi
-          [ "$probe_left" -ge "$probe_wait" ] || { probe_wait=$probe_left; probe_cut=1; }
+      if [ "$probe_must" != true ]; then
+        probe_left=$((probe_stop_at - $(date +%s)))
+        if [ "$probe_left" -le 0 ]; then
+          probe_skipped=$(jq -cn --argjson skipped "$probe_skipped" --argjson indexes "$probe_indexes" '$skipped + $indexes')
+          continue
         fi
-        probe_reserve_done=1
+        [ "$probe_left" -ge "$probe_wait" ] || { probe_wait=$probe_left; probe_cut=1; }
       fi
-      probe_total=$(jq -r --argjson indexes "$probe_indexes" 'map(select(.index as $i | $indexes | index($i) != null)) | length' "$probe_plan")
-      probe_filter "$probe_indexes" true "$probe_config" | jq --argjson request "$probe_request" '
+      probe_filter "$probe_indexes" true "$probe_config" | jq --slurpfile batch "$probe_batch_file" '
+        ($batch[0].request) as $request |
+        (.outbounds | map({key: .tag, value: .}) | from_entries) as $sources |
+        .outbounds += [$batch[0].targets[] | .tag as $tag | $sources[.from] + {tag: $tag}] |
         .burstObservatory.pingConfig += {destination: $request.url, httpMethod: $request.method, timeout: $request.timeout}
       ' > "$probe_group_config" || reply_error 'Could not assemble health check configuration'
       rm -f "$probe_metrics"
       xray run -c "$probe_group_config" > "$PROBE_TEMP_DIR/xray.log" 2>&1 &
       PROBE_XRAY_PID=$!
-      probe_seen=0
+      probe_settled=0
       probe_deadline=$(($(date +%s) + probe_wait))
       while [ "$(date +%s)" -le "$probe_deadline" ]; do
         if wget -q -Y off -T 1 -O "$probe_metrics_tmp" "http://127.0.0.1:$probe_metrics_port/debug/vars" 2>/dev/null &&
            jq -e 'type == "object"' "$probe_metrics_tmp" >/dev/null 2>&1; then
           mv "$probe_metrics_tmp" "$probe_metrics"
-          probe_seen=$(jq -r --arg prefix "$probe_prefix" '((.observatory // {}) | to_entries | map(select(.key | startswith($prefix))) | length)' "$probe_metrics" 2>/dev/null)
-          valid_number "$probe_seen" || probe_seen=0
-          [ "$probe_seen" -lt "$probe_total" ] || break
+          if jq -e --slurpfile batch "$probe_batch_file" '(.observatory // {}) as $observed |
+               all($batch[0].targets[]; $observed[.tag] != null)' "$probe_metrics" >/dev/null 2>&1; then
+            probe_settled=1
+            break
+          fi
         fi
         kill -0 "$PROBE_XRAY_PID" 2>/dev/null || break
         sleep 0.2
       done
-      if [ "$probe_seen" -lt "$probe_total" ] && [ "$probe_cut" = 1 ] && kill -0 "$PROBE_XRAY_PID" 2>/dev/null; then
-        # Не хватило общего срока: в следующий раз эта группа пойдёт раньше.
+      if [ "$probe_settled" = 0 ] && [ "$probe_cut" = 1 ] && kill -0 "$PROBE_XRAY_PID" 2>/dev/null; then
+        # Не хватило общего срока: в следующий раз очередь дойдёт раньше.
         probe_skipped=$(jq -cn --argjson skipped "$probe_skipped" --argjson indexes "$probe_indexes" '$skipped + $indexes')
-      else
-        jq -c --slurpfile meta "$probe_configs_meta" --argjson indexes "$probe_indexes" --argjson at "$(date +%s)" '
-          . as $order | [$meta[0][]? | select(.fingerprint != null) | {key: .fingerprint, value: (if .index as $i | $indexes | index($i) != null
-            then $at else $order[.fingerprint] end)} | select(.value != null)] | from_entries' "$probe_order" > "$probe_order.tmp.$$" &&
-          mv "$probe_order.tmp.$$" "$probe_order" || rm -f "$probe_order.tmp.$$"
       fi
       probe_stop_core
       [ -s "$probe_metrics" ] || continue
@@ -1168,6 +1183,12 @@ EOF
          elif ($skipped | index($index)) != null then {skipped: true, error: "До этой конфигурации очередь не дошла, проверьте ещё раз"}
          else {unfinished: true, error: "Проверка не завершилась, повторите её"} end)]
     ' "$probe_observed" > "$probe_results" 2>/dev/null || printf '[]\n' > "$probe_results"
+    jq -c --slurpfile meta "$probe_configs_meta" --slurpfile results "$probe_results" --argjson at "$(date +%s)" '
+      . as $order |
+      ([$results[0][] | select(.skipped != true and .fingerprint != null) | {key: .fingerprint, value: $at}] | from_entries) as $done |
+      [$meta[0][]? | .fingerprint | strings | {key: ., value: ($done[.] // $order[.])} | select(.value != null)] |
+      from_entries' "$probe_order" > "$probe_order.tmp.$$" &&
+      mv "$probe_order.tmp.$$" "$probe_order" || rm -f "$probe_order.tmp.$$"
     if jq -n --slurpfile previous "$probe_store_previous" --slurpfile results "$probe_results" \
         --slurpfile meta "$probe_configs_meta" --argjson at "$(date +%s)" '
         ([$meta[0][]? | {key: (.index | tostring), value: .fingerprint}] | from_entries) as $fingerprints |
